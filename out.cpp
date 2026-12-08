@@ -9,6 +9,7 @@ public:
   void out_byteword_or_off(const op_t& x, bool ref_anyway);
   void out_word_or_off(const op_t& x, bool ref_anyway);
   bool out_offset_expr(const op_t& x, ea_t value);
+  bool out_target_name(const op_t& x, ea_t target, ea_t value);
   void out_24bit_or_off(const op_t& x, bool ref_anyway);
   bool out_operand(const op_t& x);
   void out_insn(void);
@@ -18,18 +19,34 @@ CASSERT(sizeof(out_m65816_t) == sizeof(outctx_t));
 
 DECLARE_OUT_FUNCS(out_m65816_t);
 
-// an offset: the name of its target (O / Ctrl+R), followed by the difference to the value when they differ ("loc_C01B0E-1")
-bool out_m65816_t::out_offset_expr(const op_t& x, ea_t value) {
-  ea_t target = op_ref_target(insn.ea, x.n, value);
-  if (!out_name_expr(x, target, target)) {
-    return false;
+bool out_m65816_t::out_target_name(const op_t& x, ea_t target, ea_t value) {
+  ea_t label = target;
+  const ea_t head = get_item_head(target);
+  qstring name;
+  if (is_struct(get_flags(head))) {
+    // Preserve an explicitly named interior address; otherwise use the instance.
+    if (target == head || get_colored_name(&name, target, GN_NOT_DUMMY) <= 0) {
+      if (get_colored_name(&name, head) > 0) label = head;
+    }
   }
-  adiff_t delta = adiff_t(value - target);
+  if (!name.empty()) out_line(name.c_str());
+  else if (!out_name_expr(x, target, target)) return false;
+
+  const adiff_t delta = adiff_t(value - label);
   if (delta != 0) {
     out_symbol(delta < 0 ? '-' : '+');
-    out_long(delta < 0 ? -delta : delta, 16);
+    if (!name.empty()) {
+      char offset[32];
+      qsnprintf(offset, sizeof(offset), "$%llX", (unsigned long long)(delta < 0 ? label - value : value - label));
+      out_line(offset, COLOR_NUMBER);
+    } else
+      out_long(delta < 0 ? -delta : delta, 16);
   }
   return true;
+}
+
+bool out_m65816_t::out_offset_expr(const op_t& x, ea_t value) {
+  return out_target_name(x, op_ref_target(insn.ea, x.n, value), value);
 }
 
 void out_m65816_t::out_byte_word(const op_t& x, bool is_byte) {
@@ -38,7 +55,7 @@ void out_m65816_t::out_byte_word(const op_t& x, bool is_byte) {
 
 void out_m65816_t::out_byte_or_off(const op_t& x, bool ref_anyway) {
   ea_t target;
-  if (get_auto_data_ref(insn, x, &target) && out_name_expr(x, target, target)) {
+  if (get_auto_data_ref(insn, x, &target) && out_target_name(x, target, target)) {
     return;
   }
 
@@ -70,7 +87,7 @@ void out_m65816_t::out_word_or_off(const op_t& x, bool ref_anyway) {
   }
 
   ea_t target;
-  if (get_auto_data_ref(insn, x, &target) && out_name_expr(x, target, target)) {
+  if (get_auto_data_ref(insn, x, &target) && out_target_name(x, target, target)) {
     return;
   }
 
@@ -85,7 +102,7 @@ void out_m65816_t::out_word_or_off(const op_t& x, bool ref_anyway) {
 
 void out_m65816_t::out_24bit_or_off(const op_t& x, bool ref_anyway) {
   ea_t target;
-  if (get_auto_data_ref(insn, x, &target) && out_name_expr(x, target, target)) {
+  if (get_auto_data_ref(insn, x, &target) && out_target_name(x, target, target)) {
     return;
   }
 
@@ -395,6 +412,14 @@ static void describe_access(const insn_t& insn, qstrvec_t* hint) {
   bool x8 = (flags & m65816_flags::IndexMode8) != 0;
   M mode = static_cast<M>(insn.insnpref);
   qstring s;
+
+  if (insn.itype == M65816_cmp || insn.itype == M65816_cpx || insn.itype == M65816_cpy) {
+    bool acc = insn.itype == M65816_cmp;
+    int size = (acc ? m8 : x8) ? 1 : 2;
+    s.sprnt("Compares %d %s (%s)", size, bytes_word(size), acc ? a_width(m8) : xy_width(x8));
+    hint->push_back(s);
+    s.clear();
+  }
 
   // stack and block moves
   switch (insn.itype) {
@@ -751,6 +776,25 @@ void m65816_t::out_banked_val(outctx_t& ctx, bool analyze_only) {
 void m65816_t::m65816_data(outctx_t& ctx, bool analyze_only) {
   flags64_t F = ctx.F;
 
+  custom_data_type_ids_t ids;
+  if (is_off0(F) && (is_tbyte(F) || (is_custom(F) && get_custom_data_type_ids(&ids, ctx.insn_ea) >= 0 && ids.dtid == data24_id))) {
+    asize_t size = get_item_size(ctx.insn_ea);
+    for (asize_t i = 0; i + 3 <= size; i += 3) {
+      ea_t ea = ctx.insn_ea + i;
+      uint32_t val = get_byte(ea) | (get_byte(ea + 1) << 8) | (get_byte(ea + 2) << 16);
+      qstring name;
+      ea_t target = format_offset24(analyze_only ? nullptr : &name, ctx.insn_ea, 0, val);
+      if (analyze_only) {
+        if (target != BADADDR) add_dref(ctx.insn_ea, target, dr_O);
+      } else {
+        ctx.out_keyword("d24");
+        ctx.out_char(' ');
+        ctx.out_line(name.c_str());
+        ctx.flush_outbuf();
+      }
+    }
+    return;
+  }
   if (!is_tbyte(F)) {
     if (op_adds_xrefs(F, 0)) {
       out_banked_val(ctx, analyze_only);

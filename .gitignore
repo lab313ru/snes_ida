@@ -4,5 +4,6 @@
 releases/**
 snes_ldr/**
 snes_proc/**
+snes_tiles/**
 test_sources/**
 build/**

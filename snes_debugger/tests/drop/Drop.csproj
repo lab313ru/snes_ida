@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Avalonia.Base" HintPath="$(MesenDir)/Avalonia.Base.dll" />
+    <Reference Include="Avalonia.Controls" HintPath="$(MesenDir)/Avalonia.Controls.dll" />
+  </ItemGroup>
+</Project>

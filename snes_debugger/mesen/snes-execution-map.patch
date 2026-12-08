@@ -1,0 +1,118 @@
+--- a/Core/SNES/Debugger/SnesDebugger.cpp
++++ b/Core/SNES/Debugger/SnesDebugger.cpp
+@@ -40,6 +40,61 @@
+ #include "Utilities/CRC32.h"
+ #include "Shared/MemoryOperationType.h"
+ 
++#include <mutex>
++namespace {
++std::atomic<bool> idaMapEnabled{false};
++std::atomic<uint32_t> idaSeen[3][0x1000000 / 32]{};
++std::mutex idaMapMutex;
++std::vector<uint64_t> idaPending;
++}
++
++// Low 24 bits are the bus PC. The remaining bytes hold opcode, width flag and operand bytes.
++uint64_t DescribeIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags)
++{
++	auto mode = SnesDisUtils::OpMode[opcode];
++	uint8_t flag = mode == SnesAddrMode::ImmM ? 0x20 : mode == SnesAddrMode::ImmX ? 0x10 : 0;
++	if(!flag) return address;
++	uint64_t bytes = (flags & flag) ? 1 : 2;
++	return address | (uint64_t(opcode) << 24) | (uint64_t(flag) << 32) | (bytes << 40);
++}
++
++namespace {
++void RecordIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags)
++{
++	if(!idaMapEnabled.load(std::memory_order_relaxed)) return;
++	uint64_t record = DescribeIdaOpcode(address, opcode, flags);
++	auto &word = idaSeen[record >> 40][address >> 5];
++	uint32_t bit = uint32_t(1) << (address & 31);
++	if(word.load(std::memory_order_relaxed) & bit) return;
++	std::lock_guard<std::mutex> lock(idaMapMutex);
++	if(idaMapEnabled.load() && !(word.fetch_or(bit) & bit)) idaPending.push_back(record);
++}
++}
++
++void ConfigureIdaOpcodeMap(bool enabled)
++{
++	std::lock_guard<std::mutex> lock(idaMapMutex);
++	idaMapEnabled.store(false);
++	idaPending.clear();
++	if(enabled) {
++		for(auto &width : idaSeen) {
++			for(auto &word : width) word.store(0, std::memory_order_relaxed);
++		}
++		idaMapEnabled.store(true);
++	}
++}
++
++uint32_t DrainIdaOpcodes(uint32_t *addresses, uint64_t *records, uint32_t capacity)
++{
++	std::lock_guard<std::mutex> lock(idaMapMutex);
++	uint32_t count = std::min<uint32_t>((uint32_t)idaPending.size(), capacity);
++	auto start = idaPending.end() - count;
++	if(records) std::copy(start, idaPending.end(), records);
++	else std::transform(start, idaPending.end(), addresses, [](uint64_t entry) { return uint32_t(entry & 0xffffff); });
++	idaPending.resize(idaPending.size() - count);
++	return count;
++}
++
+ SnesDebugger::SnesDebugger(Debugger* debugger, CpuType cpuType) : IDebugger(debugger->GetEmulator())
+ {
+ 	_cpuType = cpuType;
+@@ -236,6 +291,7 @@
+ 	}
+ 
+ 	if(type == MemoryOperationType::ExecOpCode) {
++		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS);
+ 		_cdlExt->ProcessOpCodeFetch();
+ 		if(_traceLogger->IsEnabled()) {
+ 			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);
+--- a/InteropDLL/DebugApiWrapper.cpp
++++ b/InteropDLL/DebugApiWrapper.cpp
+@@ -22,10 +22,15 @@
+ #include "Core/Debugger/ITraceLogger.h"
+ #include "Core/Debugger/TraceLogFileSaver.h"
+ #include "Core/Debugger/FrozenAddressManager.h"
++#include "Core/SNES/SnesCpuTypes.h"
++#include "Core/Debugger/DisassemblyInfo.h"
+ #include "Core/Gameboy/GbTypes.h"
+ #include "Utilities/StringUtilities.h"
+ 
+ extern unique_ptr<Emulator> _emu;
++void ConfigureIdaOpcodeMap(bool enabled);
++uint32_t DrainIdaOpcodes(uint32_t *addresses, uint64_t *records, uint32_t capacity);
++uint64_t DescribeIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags);
+ 
+ template<typename T>
+ T WrapDebuggerCall(std::function<T(Debugger* debugger)> func)
+@@ -53,6 +58,27 @@
+ 
+ extern "C"
+ {
++	DllExport void __stdcall SetIdaOpcodeMap(int enabled) { ConfigureIdaOpcodeMap(enabled != 0); }
++	DllExport uint32_t __stdcall GetIdaOpcodes(uint32_t *output, uint32_t capacity) { return DrainIdaOpcodes(output, nullptr, capacity); }
++	DllExport uint32_t __stdcall GetIdaOpcodeWidths(uint64_t *output, uint32_t capacity) { return DrainIdaOpcodes(nullptr, output, capacity); }
++	DllExport uint64_t __stdcall GetIdaWidthAt(uint32_t pc, uint8_t opcode, uint8_t flags) { return DescribeIdaOpcode(pc, opcode, flags); }
++	DllExport int __stdcall GetIdaOperand(uint32_t pc, uint32_t *address, uint32_t *width, uint32_t *value)
++	{
++		return WrapDebuggerCall<int>([&](Debugger *dbg) {
++			SnesCpuState state{};
++			dbg->GetCpuState(state, CpuType::Snes);
++			state.K = (uint8_t)(pc >> 16);
++			state.PC = (uint16_t)pc;
++			auto *memory = dbg->GetMemoryDumper();
++			DisassemblyInfo instruction(pc, state.PS & 0x30, CpuType::Snes, MemoryType::SnesMemory, memory);
++			auto operand = instruction.GetEffectiveAddress(dbg, &state, CpuType::Snes);
++			if(operand.Address < 0) return 0;
++			*address = (uint32_t)operand.Address;
++			*width = operand.ValueSize;
++			*value = *width ? instruction.GetMemoryValue(operand, memory, MemoryType::SnesMemory) : 0;
++			return 1;
++		});
++	}
+ 	//Debugger wrapper
+ 	DllExport void __stdcall InitializeDebugger()
+ 	{

@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'UI'">
+    <StartupObject>Mesen.IdaBridge</StartupObject>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'UI'">
+    <Compile Include="$(MSBuildThisFileDirectory)IdaBridge.cs" />
+  </ItemGroup>
+</Project>

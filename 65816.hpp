@@ -4,6 +4,7 @@
 #include <xref.hpp>
 #include <offset.hpp>
 #include "ins.hpp"
+#include "snes_hint.hpp"
 #include <set>
 
 #define BANK_PREFIX "BANK"
@@ -14,114 +15,14 @@ inline ea_t get_segm_start_ea(ea_t ea) {
 	return get_segment_info(&si, ea) ? si.start_ea : BADADDR;
 }
 
-enum class m65816_mode : uint8_t {// 
-	Im8, // #$00 - one byte
-	Imm, // #$00/00 - depend on m
-	Imx, // #$00/00 - depend on x
-	Sr,   // $00,S - by stack
-	Dp,   // $00 - direct page reg
-	Dps,  // ($00) - by stack, direct page reg
-	Dpx,  // $00,X - direct page reg
-	Dpy,  // $00,Y - direct page reg
-	Idp,  // ($00) - direct page reg
-	Idx,  // ($00,X) - direct page reg
-	Idy,  // ($00),Y - direct page reg
-	Idl,  // [$00] - direct page reg
-	Idly, // [$00],Y - direct page reg
-	Isy,  // ($00,S),Y - by stack
-	Absd,  // $0000 - by DBR for data
-	Absp,  // $0000 - by PBR for jumps
-	Abx,  // $0000,X - by DBR for data
-	Aby,  // $0000,Y - by DBR for data
-	Ablp,  // $000000 - absolute jump
-	Abld,  // $000000 - absolute ref
-	Alx,  // $000000,X - absolute
-	Ind,  // ($0000) - Uses Zero bank
-	Iax,  // ($0000,X) - Uses Program bank
-	Ial,  // [$000000] - absolute
-	Rel,  // $0000 (8 bits PC-relative)
-	Rell, // $0000 (16 bits PC-relative)
-	Bm,   // $00,$00
-	Stk,  // no args
-	Regs,  // no args
-	Last,
-};
-
-typedef m65816_mode M;
-const m65816_mode m65816_OpMode[256] = {
-	// 0        1       2        3       4        5       6       7        8        9       A        B        C        D        E        F 
-	M::Im8,  M::Idx, M::Im8,  M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Stk,  M::Imm, M::Regs, M::Stk,  M::Absd, M::Absd, M::Absd, M::Abld, // 0
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dp,   M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Regs, M::Regs, M::Absd, M::Abx,  M::Abx,  M::Alx,  // 1
-	M::Absp, M::Idx, M::Ablp, M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Stk,  M::Imm, M::Regs, M::Stk,  M::Absd, M::Absd, M::Absd, M::Abld, // 2
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dpx,  M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Regs, M::Regs, M::Abx,  M::Abx,  M::Abx,  M::Alx,  // 3
-	M::Stk,  M::Idx, M::Im8,  M::Sr,  M::Bm,   M::Dp,  M::Dp,  M::Idl,  M::Stk,  M::Imm, M::Regs, M::Stk,  M::Absp, M::Absd, M::Absd, M::Abld, // 4
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Bm,   M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Stk,  M::Regs, M::Ablp, M::Abx,  M::Abx,  M::Alx,  // 5
-	M::Stk,  M::Idx, M::Rell, M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Stk,  M::Imm, M::Regs, M::Stk,  M::Ind,  M::Absd, M::Absd, M::Abld, // 6
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dpx,  M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Stk,  M::Regs, M::Iax,  M::Abx,  M::Abx,  M::Alx,  // 7
-	M::Rel,  M::Idx, M::Rell, M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Regs, M::Imm, M::Regs, M::Stk,  M::Absd, M::Absd, M::Absd, M::Abld, // 8
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dpx,  M::Dpx, M::Dpy, M::Idly, M::Regs, M::Aby, M::Regs, M::Regs, M::Absd, M::Abx,  M::Abx,  M::Alx,  // 9
-	M::Imx,  M::Idx, M::Imx,  M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Regs, M::Imm, M::Regs, M::Stk,  M::Absd, M::Absd, M::Absd, M::Abld, // A
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dpx,  M::Dpx, M::Dpy, M::Idly, M::Regs, M::Aby, M::Regs, M::Regs, M::Abx,  M::Abx,  M::Aby,  M::Alx,  // B
-	M::Imx,  M::Idx, M::Im8,  M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Regs, M::Imm, M::Regs, M::Regs, M::Absd, M::Absd, M::Absd, M::Abld, // C
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Dps,  M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Stk,  M::Regs, M::Ial,  M::Abx,  M::Abx,  M::Alx,  // D
-	M::Imx,  M::Idx, M::Im8,  M::Sr,  M::Dp,   M::Dp,  M::Dp,  M::Idl,  M::Regs, M::Imm, M::Regs, M::Regs, M::Absd, M::Absd, M::Absd, M::Abld, // E
-	M::Rel,  M::Idy, M::Idp,  M::Isy, M::Absd, M::Dpx, M::Dpx, M::Idly, M::Regs, M::Aby, M::Stk,  M::Regs, M::Iax,  M::Abx,  M::Abx,  M::Alx   // F
-};
-
-const uint8_t m65816_OpSize[] = {
-	2, // Im8
-	0, // Imm
-	0, // Imx
-	2, // Sr
-	2, // Dp
-	2, // Dps
-	2, // Dpx
-	2, // Dpy
-	2, // Idp
-	2, // Idx
-	2, // Idy
-	2, // Idl
-	2, // Idly
-	2, // Isy
-	3, // Absd
-	3, // Absp
-	3, // Abx
-	3, // Aby
-	4, // Ablp
-	4, // Abld
-	4, // Alx
-	3, // Ind
-	3, // Iax
-	3, // Ial
-	2, // Rel
-	3, // Rell
-	3, // Bm
-	1, // Stk
-	1, // Regs
-};
-
-CASSERT(static_cast<int>(M::Last) == qnumber(m65816_OpSize));
+#include "snes_opcode.hpp"
 
 enum m65816_regs : int {
 	rA, rX, rY, rSP, rPC, rD, rDB, rP,
 	rVcs, rVds
 };
 
-enum m65816_flags : uint8_t {
-	Carry = 0x01,
-	Zero = 0x02,
-	IrqDisable = 0x04,
-	Decimal = 0x08,
 
-	/* Use 8-bit operations on indexes */
-	IndexMode8 = 0x10,
-
-	/* Use 8-bit operations on memory accesses and accumulator */
-	MemoryMode8 = 0x20,
-
-	Overflow = 0x40,
-	Negative = 0x80
-};
 
 static const char  switch_bitmode_action_name[] = "65816:switch_bitmode";
 static const char set_cur_offset_bank_action_name[] = "65816:set_cur_offset_bank";
@@ -134,7 +35,6 @@ extern netnode helper;
 extern bool can_change_mem_mode(ea_t ea);
 extern bool can_change_idx_mode(ea_t ea);
 
-#define FLAGS_BITMODE_TAG ('P')
 #define MANUAL_BITMODE_TAG ('O')
 #define MANUAL_BASE_TAG ('R')
 
@@ -166,13 +66,7 @@ inline bool ea_is_auto_bitmode(ea_t ea) {
 }
 
 inline uint8_t ea_get_flags(ea_t ea) {
-	uint8_t res = helper.charval_ea(ea, FLAGS_BITMODE_TAG);
-
-	if (res == 0xFF) {
-		res = 0;
-	}
-
-	return res;
+	return stored_mode_flags(helper, ea);
 }
 
 inline uint8_t ea_set_mem_bitmode(ea_t ea, bool clear) {
@@ -270,6 +164,7 @@ inline ea_t op_ref_target(ea_t ea, int n, ea_t value) {
 extern int data24_id;
 extern int data24_num_fid;
 extern int data24_off_fid;
+ea_t format_offset24(qstring* out, ea_t ea, int n, uint32_t value, const refinfo_t* member_ref = nullptr);
 bool toggle_data24_offset(ea_t ea);
 bool create_data24(ea_t ea, bool offset);
 bool search_immediate_action(const char* name);
@@ -290,6 +185,21 @@ enum class set_offset_bank_mode_t : uint8_t {
 	SOB_CUSTOM,
 };
 
+inline ea_t current_offset_bank(ea_t ea) {
+	const ea_t base = ea & 0xFF0000;
+	return is_mapped(base) ? base : get_segm_start_ea(ea);
+}
+
+inline void apply_offset_bank(ea_t ea, int operand, ea_t base, int size) {
+	ea_clr_bank(ea);
+	ea_set_bank(ea, operand, base, size);
+	plan_ea(ea);
+}
+
+inline ea_t wram_offset_bank() { return get_segm_start_ea(use_mapping(0)); }
+inline ea_t zero_offset_bank() { return get_segm_start_ea(0); }
+
+void populate_operand_banks(TPopupMenu* popup, const action_activation_ctx_t& ctx);
 struct set_offset_bank_action_t : public action_handler_t {
 private:
 	set_offset_bank_mode_t _mode;
@@ -308,7 +218,7 @@ public:
 		if (create_data24(ctx->cur_ea, true)) {
 			return 1; // unexplored bytes: d24 offset
 		}
-		ea_clr_bank(ctx->cur_ea);
+
 
 		int opnum = get_opnum();
 
@@ -337,27 +247,19 @@ public:
 
 		switch (mode) {
 		case set_offset_bank_mode_t::SOB_CURRENT: {
-			start_ea = ctx->cur_ea & 0xFF0000;
-
-			if (!is_mapped(start_ea)) {
-				start_ea = get_segm_start_ea(ctx->cur_ea);
-			}
+			start_ea = current_offset_bank(ctx->cur_ea);
 		} break;
 		case set_offset_bank_mode_t::SOB_SELECT: {
 			qstring title;
 			title.sprnt("Choose Bank for offset %a at %a", ctx->cur_value, ctx->cur_ea);
 
-			start_ea = ctx->cur_ea & 0xFF0000;
-
-			if (!is_mapped(start_ea)) {
-				start_ea = get_segm_start_ea(ctx->cur_ea);
-			}
+			start_ea = current_offset_bank(ctx->cur_ea);
 
 			segment_t* seg = choose_segm(title.c_str(), start_ea);
 			start_ea = (seg != nullptr) ? seg->start_ea : BADADDR;
 		} break;
 		case set_offset_bank_mode_t::SOB_ZERO: {
-			start_ea = get_segm_start_ea(0);
+			start_ea = zero_offset_bank();
 		} break;
 		case set_offset_bank_mode_t::SOB_CUSTOM: {
 			ea_t asked_addr = BADADDR;
@@ -366,7 +268,7 @@ public:
 			}
 		} break;
 		default: { // WRAM
-			start_ea = get_segm_start_ea(use_mapping(0)); // by default it points to zero page
+			start_ea = wram_offset_bank(); // by default it points to zero page
 		} break;
 		}
 
@@ -412,8 +314,7 @@ public:
 			if (is_code(get_flags(ctx->cur_ea)) && decode_insn(&insn, ctx->cur_ea)) {
 				size = insn.size - insn.ops[opnum].offb;
 			}
-			ea_set_bank(ctx->cur_ea, opnum, start_ea, size);
-			plan_ea(ctx->cur_ea);
+			apply_offset_bank(ctx->cur_ea, opnum, start_ea, size);
 		}
 
 		return 1;
@@ -507,15 +408,15 @@ enum : uint8_t {
 
 // Which of DB / D / PB the operand of an instruction depends on (for the reference that is created from it)
 inline uint8_t insn_known_regs_used(ea_t ea) {
-	insn_t insn;
-	if (!is_code(get_flags(ea)) || decode_insn(&insn, ea) <= 0) {
+	if (!is_code(get_flags(ea))) {
 		return 0;
 	}
-	switch (static_cast<M>(insn.insnpref)) {
+	const auto opcode = get_db_byte(ea);
+	switch (m65816_OpMode[opcode]) {
 	case M::Absd:
 	case M::Abx:
 	case M::Aby:
-		return insn.itype == M65816_pea ? 0 : EKR_DB;
+		return itype2opcode[opcode] == M65816_pea ? 0 : EKR_DB;
 	case M::Dp:
 	case M::Dps:
 	case M::Dpx:
@@ -808,7 +709,8 @@ struct switch_bitmode_action_t : public action_handler_t {
 		if (regs == 0) {
 			regs = EKR_DB | EKR_D | EKR_PB;
 		}
-		if (edit_known_regs(start, end, has_range, regs) && dirty != nullptr) {
+		if (!edit_known_regs(start, end, has_range, regs)) return 0;
+		if (dirty != nullptr) {
 			*dirty = true;
 		}
 		return 1;
@@ -826,6 +728,13 @@ void describe_insn(const insn_t& insn, qstrvec_t* listing, qstrvec_t* hint);
 // IDA's own hint (e.g. for a name under the mouse) is kept below it.
 struct reg_hint_listener_t : public event_listener_t {
 	virtual ssize_t idaapi on_event(ssize_t code, va_list va) override {
+		if (code == ui_finish_populating_widget_popup) {
+			auto* view = va_arg(va, TWidget*);
+			auto* popup = va_arg(va, TPopupMenu*);
+			auto* ctx = va_arg(va, const action_activation_ctx_t*);
+			if (ctx && get_widget_type(view) == BWN_DISASM) populate_operand_banks(popup, *ctx);
+			return 0;
+		}
 		if (code == ui_preprocess_action) {
 			const char* name = va_arg(va, const char*);
 			if (name != nullptr && strcmp(name, "MakeCode") == 0) {
@@ -865,8 +774,8 @@ struct reg_hint_listener_t : public event_listener_t {
 		for (const qstring& line : lines) {
 			hint->append(line);
 			hint->append('\n');
-			(*important_lines)++;
 		}
+		size_snes_hint(*hint, important_lines);
 		if (hint->find(REG_HINTS_MARKER) == qstring::npos) {
 			hint->append(REG_HINTS_MARKER);
 		}
@@ -972,6 +881,12 @@ inline ea_t get_data_target(uint32_t bank, uint32_t addr) {
 
 // Size of the data an o_mem operand refers to: the value read/written (by M, or by X for LDX/LDY/STX/STY/CPX/CPY),
 // or the pointer for the indirect modes (2 bytes, 3 for [dp]; tbyte is 3 bytes for this processor)
+inline op_dtype_t memory_value_dtype(uint16_t itype, uint8_t flags) {
+	bool index_reg = itype == M65816_ldx || itype == M65816_ldy || itype == M65816_stx || itype == M65816_sty
+		|| itype == M65816_cpx || itype == M65816_cpy;
+	return (flags & (index_reg ? m65816_flags::IndexMode8 : m65816_flags::MemoryMode8)) ? dt_byte : dt_word;
+}
+
 inline op_dtype_t get_data_dtype(uint16_t itype, M mode, uint8_t flags) {
 	switch (mode) {
 	case M::Idp: case M::Idx: case M::Idy: case M::Isy: case M::Dps:
@@ -984,10 +899,7 @@ inline op_dtype_t get_data_dtype(uint16_t itype, M mode, uint8_t flags) {
 	if (itype == M65816_pea) {
 		return dt_word;
 	}
-	bool index_reg = itype == M65816_ldx || itype == M65816_ldy || itype == M65816_stx || itype == M65816_sty
-		|| itype == M65816_cpx || itype == M65816_cpy;
-	bool is8 = (flags & (index_reg ? m65816_flags::IndexMode8 : m65816_flags::MemoryMode8)) != 0;
-	return is8 ? dt_byte : dt_word;
+	return memory_value_dtype(itype, flags);
 }
 
 // 16-bit code address used with the program bank (JMP/JSR abs, JMP/JSR (abs,X)): the target depends on the bank the
@@ -1086,9 +998,10 @@ inline void add_op_possible_dref(ea_t addr, const op_t& x, const insn_t& insn, b
 		if (is_mapped(ea)) {
 			ea_t target = op_ref_target(insn.ea, x.n, ea);
 			insn.add_dref(target, x.offb, dr_O);
-			// data of the accessed size only for a memory operand: an immediate value (#) is just an address,
-			// what is there is unknown (it may be code, as the pointer to a routine)
-			if (target == ea && x.type == o_mem && !is_indexed_operand(insn)) {
+			// An explicitly converted immediate can describe previously unexplored data.
+			bool new_immediate = x.type == o_imm && is_unknown(get_flags(ea))
+				&& (x.dtype == dt_byte || is_unknown(get_flags(ea + 1)));
+			if (target == ea && (new_immediate || (x.type == o_mem && !is_indexed_operand(insn)))) {
 				insn.create_op_data(ea, x);
 			}
 		}

@@ -1,37 +1,6 @@
 #include "65816.hpp"
 #include <ida.hpp>
 
-static const m65816_opcode itype2opcode[256] = {
-  //0         1           2           3           4           5           6           7           8           9           a           b           c           d           e           f
-  M65816_brk, M65816_ora, M65816_cop, M65816_ora, M65816_tsb, M65816_ora, M65816_asl, M65816_ora, M65816_php, M65816_ora, M65816_asl, M65816_phd, M65816_tsb, M65816_ora, M65816_asl, M65816_ora, // 0
-  M65816_bpl, M65816_ora, M65816_ora, M65816_ora, M65816_trb, M65816_ora, M65816_asl, M65816_ora, M65816_clc, M65816_ora, M65816_inc, M65816_tcs, M65816_trb, M65816_ora, M65816_asl, M65816_ora, // 1
-  M65816_jsr, M65816_and, M65816_jsl, M65816_and, M65816_bit, M65816_and, M65816_rol, M65816_and, M65816_plp, M65816_and, M65816_rol, M65816_pld, M65816_bit, M65816_and, M65816_rol, M65816_and, // 2
-  M65816_bmi, M65816_and, M65816_and, M65816_and, M65816_bit, M65816_and, M65816_rol, M65816_and, M65816_sec, M65816_and, M65816_dec, M65816_tsc, M65816_bit, M65816_and, M65816_rol, M65816_and, // 3
-  M65816_rti, M65816_eor, M65816_wdm, M65816_eor, M65816_mvp, M65816_eor, M65816_lsr, M65816_eor, M65816_pha, M65816_eor, M65816_lsr, M65816_phk, M65816_jmp, M65816_eor, M65816_lsr, M65816_eor, // 4
-  M65816_bvc, M65816_eor, M65816_eor, M65816_eor, M65816_mvn, M65816_eor, M65816_lsr, M65816_eor, M65816_cli, M65816_eor, M65816_phy, M65816_tcd, M65816_jml, M65816_eor, M65816_lsr, M65816_eor, // 5
-  M65816_rts, M65816_adc, M65816_per, M65816_adc, M65816_stz, M65816_adc, M65816_ror, M65816_adc, M65816_pla, M65816_adc, M65816_ror, M65816_rtl, M65816_jmp, M65816_adc, M65816_ror, M65816_adc, // 6
-  M65816_bvs, M65816_adc, M65816_adc, M65816_adc, M65816_stz, M65816_adc, M65816_ror, M65816_adc, M65816_sei, M65816_adc, M65816_ply, M65816_tdc, M65816_jmp, M65816_adc, M65816_ror, M65816_adc, // 7
-  M65816_bra, M65816_sta, M65816_brl, M65816_sta, M65816_sty, M65816_sta, M65816_stx, M65816_sta, M65816_dey, M65816_bit, M65816_txa, M65816_phb, M65816_sty, M65816_sta, M65816_stx, M65816_sta, // 8
-  M65816_bcc, M65816_sta, M65816_sta, M65816_sta, M65816_sty, M65816_sta, M65816_stx, M65816_sta, M65816_tya, M65816_sta, M65816_txs, M65816_txy, M65816_stz, M65816_sta, M65816_stz, M65816_sta, // 9
-  M65816_ldy, M65816_lda, M65816_ldx, M65816_lda, M65816_ldy, M65816_lda, M65816_ldx, M65816_lda, M65816_tay, M65816_lda, M65816_tax, M65816_plb, M65816_ldy, M65816_lda, M65816_ldx, M65816_lda, // a
-  M65816_bcs, M65816_lda, M65816_lda, M65816_lda, M65816_ldy, M65816_lda, M65816_ldx, M65816_lda, M65816_clv, M65816_lda, M65816_tsx, M65816_tyx, M65816_ldy, M65816_lda, M65816_ldx, M65816_lda, // b
-  M65816_cpy, M65816_cmp, M65816_rep, M65816_cmp, M65816_cpy, M65816_cmp, M65816_dec, M65816_cmp, M65816_iny, M65816_cmp, M65816_dex, M65816_wai, M65816_cpy, M65816_cmp, M65816_dec, M65816_cmp, // c
-  M65816_bne, M65816_cmp, M65816_cmp, M65816_cmp, M65816_pei, M65816_cmp, M65816_dec, M65816_cmp, M65816_cld, M65816_cmp, M65816_phx, M65816_stp, M65816_jml, M65816_cmp, M65816_dec, M65816_cmp, // d
-  M65816_cpx, M65816_sbc, M65816_sep, M65816_sbc, M65816_cpx, M65816_sbc, M65816_inc, M65816_sbc, M65816_inx, M65816_sbc, M65816_nop, M65816_xba, M65816_cpx, M65816_sbc, M65816_inc, M65816_sbc, // e
-  M65816_beq, M65816_sbc, M65816_sbc, M65816_sbc, M65816_pea, M65816_sbc, M65816_inc, M65816_sbc, M65816_sed, M65816_sbc, M65816_plx, M65816_xce, M65816_jsr, M65816_sbc, M65816_inc, M65816_sbc  // f
-};
-
-static uint8_t get_op_size(M addrMode, uint8_t flags) {
-  if (addrMode == M::Imx) {
-    return (flags & m65816_flags::IndexMode8) ? 2 : 3;
-  }
-  else if (addrMode == M::Imm) {
-    return (flags & m65816_flags::MemoryMode8) ? 2 : 3;
-  }
-
-  return m65816_OpSize[static_cast<int>(addrMode)];
-}
-
 bool can_change_mem_mode(ea_t ea) {
   uint8_t opCode = get_byte(ea);
   M addrMode = m65816_OpMode[opCode];
@@ -159,7 +128,7 @@ int idaapi m65816_t::ana(insn_t* _insn) { // SnesDisUtils.cpp / Mesen2
   case M::Imx: { // #$00/00 - depend on x (opcodes: $E0/CPX, $C0/CPY, $A0/LDY, $A2/LDX)
     insn.Op1.type = o_imm;
     insn.Op1.value = insn.Op1.addr = opAddr;
-    insn.Op1.dtype = dtype;
+    insn.Op1.dtype = opSize == 3 ? dt_word : dt_byte;
   } break;
   case M::Sr: // $00,S - by stack (opcodes: $E3/SBC, $C3/CMP, $A3/LDA, $83/STA, $63/ADC, $43/EOR, $23/AND, $03/ORA)
   case M::Dpx: // $00,X - direct page reg
@@ -247,6 +216,9 @@ int idaapi m65816_t::ana(insn_t* _insn) { // SnesDisUtils.cpp / Mesen2
   // the size of the data the operand refers to (used for the data created at the referenced address)
   if (insn.Op1.type == o_mem && addrMode != M::Bm) {
     insn.Op1.dtype = get_data_dtype(insn.itype, addrMode, flags);
+    // Expose the final access width to the debugger even when dtype describes a pointer.
+    if (addrMode != M::Dps && insn.itype != M65816_pea)
+      insn.Op1.specval = get_dtype_size(memory_value_dtype(insn.itype, flags));
   }
 
   if (recurse_ana) {

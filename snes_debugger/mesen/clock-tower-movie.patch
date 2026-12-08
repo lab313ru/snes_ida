@@ -1,0 +1,131 @@
+diff --git a/Core/SNES/SnesCpu.h b/Core/SNES/SnesCpu.h
+--- a/Core/SNES/SnesCpu.h
++++ b/Core/SNES/SnesCpu.h
+@@ -329,6 +329,17 @@
+ 
+ public:
+ 	#ifndef DUMMYCPU
++private:
++	uint32_t _movieReturnAddress = UINT32_MAX;
++	std::function<void()> _movieReturnHook;
++
++public:
++	void SetMovieReturnHook(uint32_t address, std::function<void()> hook)
++	{
++		_movieReturnAddress = address;
++		_movieReturnHook = std::move(hook);
++	}
++
+ 	SnesCpu(SnesConsole* console);
+ 	#else
+ 	DummySnesCpu(SnesConsole* console, CpuType type);
+diff --git a/Core/SNES/SnesCpu.Instructions.h b/Core/SNES/SnesCpu.Instructions.h
+--- a/Core/SNES/SnesCpu.Instructions.h
++++ b/Core/SNES/SnesCpu.Instructions.h
+@@ -508,6 +508,11 @@
+ 
+ void SnesCpu::RTS()
+ {
++#if !defined(DUMMYCPU) && !defined(SA1)
++	if(_movieReturnAddress == GetProgramAddress(static_cast<uint16_t>(_state.PC - 1))) {
++		_movieReturnHook();
++	}
++#endif
+ 	Idle();
+ 	Idle();
+ 
+diff --git a/Core/Shared/Movies/MovieManager.cpp b/Core/Shared/Movies/MovieManager.cpp
+--- a/Core/Shared/Movies/MovieManager.cpp
++++ b/Core/Shared/Movies/MovieManager.cpp
+@@ -5,6 +5,7 @@
+ #include "Shared/Emulator.h"
+ #include "Shared/Movies/MovieManager.h"
+ #include "Shared/Movies/MesenMovie.h"
++#include "Shared/Movies/ClockTowerMovie.h"
+ #include "Shared/Movies/BizHawkMovie.h"
+ #include "Shared/Movies/MovieRecorder.h"
+ 
+@@ -35,7 +36,9 @@
+ 			reader.LoadArchive(fileData);
+ 
+ 			vector<string> files = reader.GetFileList();
+-			if(std::find(files.begin(), files.end(), "GameSettings.txt") != files.end()) {
++			if(reader.CheckFile(ClockTowerMovie::TrackName)) {
++				player.reset(new ClockTowerMovie(_emu, forTest));
++			} else if(std::find(files.begin(), files.end(), "GameSettings.txt") != files.end()) {
+ 				player.reset(new MesenMovie(_emu, forTest));
+ 			} else if(std::find(files.begin(), files.end(), "Input Log.txt") != files.end()) {
+ 				player.reset(new BizHawkMovie(_emu, false));
+diff --git a/Core/Shared/Movies/ClockTowerMovie.h b/Core/Shared/Movies/ClockTowerMovie.h
+new file mode 100644
+--- /dev/null
++++ b/Core/Shared/Movies/ClockTowerMovie.h
+@@ -0,0 +1,68 @@
++#pragma once
++#include "Shared/Movies/MesenMovie.h"
++#include "Shared/Emulator.h"
++#include "Shared/BaseControlManager.h"
++#include "Shared/SettingTypes.h"
++#include "SNES/SnesConsole.h"
++#include "SNES/SnesCpu.h"
++#include "SNES/SnesMemoryManager.h"
++#include "Utilities/StringUtilities.h"
++#include "Utilities/ZipReader.h"
++
++// Clock Tower rotates an eight-byte RNG inside its interrupt wait loop. The
++// number of rotations depends on CPU timing, even for identical controller input.
++class ClockTowerMovie final : public MesenMovie
++{
++	shared_ptr<vector<uint8_t>> _seeds;
++
++	bool ApplySettings(istream& settings) override
++	{
++		if(!_seeds) {
++			if(_emu->GetConsoleType() != ConsoleType::Snes ||
++				StringUtilities::ToLower(_emu->GetHash(HashType::Sha1)) != "feb998d4e963a76a4dee6351edab894af431eeba") {
++				MessageManager::DisplayMessage("Movie", "Clock Tower replay requires the original Japanese ROM.");
++				return false;
++			}
++			auto seeds = std::make_shared<vector<uint8_t>>();
++			if(!_reader->ExtractFile(TrackName, *seeds) || _inputData.empty() || seeds->size() / 8 != _inputData.size() || seeds->size() % 8 != 0) {
++				MessageManager::DisplayMessage("Movie", "Invalid Clock Tower RNG track.");
++				return false;
++			}
++			_seeds = std::move(seeds);
++		}
++		return MesenMovie::ApplySettings(settings);
++	}
++
++public:
++	static constexpr const char* TrackName = "ClockTowerJ-Rng-v1.bin";
++	using MesenMovie::MesenMovie;
++
++	void ProcessNotification(ConsoleNotificationType type, void* parameter) override
++	{
++		MesenMovie::ProcessNotification(type, parameter);
++		if(type == ConsoleNotificationType::AfterInitConsole && _seeds) {
++			auto console = std::static_pointer_cast<SnesConsole>(_emu->GetConsole());
++			auto controls = console->GetControlManager();
++			auto ram = console->GetMemoryManager()->DebugGetWorkRam();
++			// The CPU owns the callback. The movie owns the data, so stopping or
++			// unloading it releases the track without extending the console lifetime.
++			std::weak_ptr<vector<uint8_t>> track = _seeds;
++			console->GetCpu()->SetMovieReturnHook(0x80D1D9, [track, controls, ram]() {
++				auto data = track.lock();
++				size_t frame = controls->GetPollCounter() - 1U;
++				if(data && frame < data->size() / 8) {
++					const uint8_t* seed = data->data() + frame * 8;
++					if(std::any_of(seed, seed + 8, [](uint8_t b) { return b != 0; })) {
++						memcpy(ram + 0x168, seed, 8);
++					}
++				}
++			});
++		}
++	}
++
++	void Stop() override
++	{
++		_seeds.reset();
++		MesenMovie::Stop();
++	}
++};

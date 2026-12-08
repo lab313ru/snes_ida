@@ -1,0 +1,19 @@
+--- a/UI/Windows/MainWindow.axaml.cs
++++ b/UI/Windows/MainWindow.axaml.cs
+@@ -226,6 +226,8 @@
+ 			}
+ 		}
+ 
++		internal static event Action<MainWindow>? EmulatorReady;
++
+ 		protected override void OnOpened(EventArgs e)
+ 		{
+ 			base.OnOpened(e);
+@@ -291,6 +293,7 @@
+ 				Dispatcher.UIThread.Post(() => {
+ 					cmdLine.LoadFiles();
+ 					cmdLine.OnAfterInit(this);
++					EmulatorReady?.Invoke(this);
+ 
+ 					if(ConfigManager.Config.Preferences.AutomaticallyCheckForUpdates) {
+ 						_model.MainMenu.CheckForUpdate(this, true);

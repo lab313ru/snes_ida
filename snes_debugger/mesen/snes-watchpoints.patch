@@ -1,0 +1,123 @@
+--- a/Core/SNES/SnesMemoryManager.cpp
++++ b/Core/SNES/SnesMemoryManager.cpp
+@@ -16,6 +16,16 @@
+ #include "Utilities/Serializer.h"
+ #include "Utilities/HexUtilities.h"
+ #include "Shared/MemoryOperationType.h"
++
++thread_local bool snesDmaAccess = false;
++
++class ScopedSnesDmaAccess
++{
++	bool _previous = snesDmaAccess;
++public:
++	ScopedSnesDmaAccess() { snesDmaAccess = true; }
++	~ScopedSnesDmaAccess() { snesDmaAccess = _previous; }
++};
+ 
+ void SnesMemoryManager::Initialize(SnesConsole* console)
+ {
+@@ -293,6 +303,7 @@
+ uint8_t SnesMemoryManager::ReadDma(uint32_t addr, bool forBusA)
+ {
+ 	IncMasterClock4();
++	ScopedSnesDmaAccess dmaAccess;
+ 
+ 	uint8_t value;
+ 	IMemoryHandler* handler = _mappings.GetHandler(addr);
+@@ -360,6 +371,7 @@
+ void SnesMemoryManager::WriteDma(uint32_t addr, uint8_t value, bool forBusA)
+ {
+ 	IncMasterClock4();
++	ScopedSnesDmaAccess dmaAccess;
+ 	if(_emu->ProcessMemoryWrite<CpuType::Snes>(addr, value, MemoryOperationType::DmaWrite)) {
+ 		IMemoryHandler* handler = _mappings.GetHandler(addr);
+ 		if(handler) {
+--- a/Core/SNES/Debugger/SnesDebugger.cpp
++++ b/Core/SNES/Debugger/SnesDebugger.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++extern thread_local bool snesDmaAccess;
+ #include "SNES/SnesCpu.h"
+ #include "SNES/Coprocessors/SA1/Sa1.h"
+ #include "SNES/SnesMemoryManager.h"
+@@ -431,7 +432,7 @@
+ 
+ void SnesDebugger::ProcessPpuRead(uint16_t addr, uint8_t value, MemoryType memoryType)
+ {
+-	MemoryOperationInfo operation(addr, value, MemoryOperationType::Read, memoryType);
++	MemoryOperationInfo operation(addr, value, snesDmaAccess ? MemoryOperationType::DmaRead : MemoryOperationType::Read, memoryType);
+ 	AddressInfo addressInfo { addr, memoryType };
+ 	_debugger->ProcessBreakConditions(CpuType::Snes, *_step.get(), _breakpointManager.get(), operation, addressInfo);
+ 	_memoryAccessCounter->ProcessMemoryRead(addressInfo, _console->GetMasterClock());
+@@ -439,7 +440,7 @@
+ 
+ void SnesDebugger::ProcessPpuWrite(uint16_t addr, uint8_t value, MemoryType memoryType)
+ {
+-	MemoryOperationInfo operation(addr, value, MemoryOperationType::Write, memoryType);
++	MemoryOperationInfo operation(addr, value, snesDmaAccess ? MemoryOperationType::DmaWrite : MemoryOperationType::Write, memoryType);
+ 	AddressInfo addressInfo { addr, memoryType };
+ 	_debugger->ProcessBreakConditions(CpuType::Snes, *_step.get(), _breakpointManager.get(), operation, addressInfo);
+ 	_memoryAccessCounter->ProcessMemoryWrite(addressInfo, _console->GetMasterClock());
+--- a/Core/SNES/RegisterHandlerB.cpp
++++ b/Core/SNES/RegisterHandlerB.cpp
+@@ -1,4 +1,5 @@
+ #include "pch.h"
++extern thread_local bool snesDmaAccess;
+ #include "SNES/RegisterHandlerB.h"
+ #include "SNES/SnesConsole.h"
+ #include "SNES/SnesPpu.h"
+@@ -33,7 +34,7 @@
+ 		if(_cheatManager->HasCheats<CpuType::Snes>()) {
+ 			_cheatManager->ApplyCheat<CpuType::Snes>(0x7E0000 | _wramPosition, value);
+ 		}
+-		_emu->ProcessMemoryRead<CpuType::Snes>(0x7E0000 | _wramPosition, value, MemoryOperationType::Read);
++		_emu->ProcessMemoryRead<CpuType::Snes>(0x7E0000 | _wramPosition, value, snesDmaAccess ? MemoryOperationType::DmaRead : MemoryOperationType::Read);
+ 		_wramPosition = (_wramPosition + 1) & 0x1FFFF;
+ 		return value;
+ 	} else if(addr >= 0x2300 && addr <= 0x23FF && _console->GetCartridge()->GetSa1()) {
+@@ -65,7 +66,7 @@
+ 	} else if(addr >= 0x2180 && addr <= 0x2183) {
+ 		switch(addr & 0xFFFF) {
+ 			case 0x2180:
+-				if(_emu->ProcessMemoryWrite<CpuType::Snes>(0x7E0000 | _wramPosition, value, MemoryOperationType::Write)) {
++				if(_emu->ProcessMemoryWrite<CpuType::Snes>(0x7E0000 | _wramPosition, value, snesDmaAccess ? MemoryOperationType::DmaWrite : MemoryOperationType::Write)) {
+ 					_workRam[_wramPosition] = value;
+ 					_wramPosition = (_wramPosition + 1) & 0x1FFFF;
+ 				}
+--- a/Core/SNES/SnesPpu.cpp
++++ b/Core/SNES/SnesPpu.cpp
+@@ -1796,7 +1796,16 @@
+ {
+ 	//During rendering, this can't read the correct VRAM address
+ 	//Unknown: does it read from the address the ppu is currently reading from (like oam/cgram)?
+-	_state.VramReadBuffer = CanAccessVram() ? _vram[GetVramAddress()] : 0;
++	if(CanAccessVram()) {
++		uint16_t word = GetVramAddress();
++		uint8_t low = (uint8_t)_vram[word];
++		uint8_t high = (uint8_t)(_vram[word] >> 8);
++		_emu->ProcessPpuRead<CpuType::Snes>(word << 1, low, MemoryType::SnesVideoRam);
++		_emu->ProcessPpuRead<CpuType::Snes>((word << 1) + 1, high, MemoryType::SnesVideoRam);
++		_state.VramReadBuffer = low | (high << 8);
++	} else {
++		_state.VramReadBuffer = 0;
++	}
+ }
+ 
+ uint16_t SnesPpu::GetVramAddress()
+@@ -1860,7 +1869,6 @@
+ 		case 0x2139: {
+ 			//VMDATALREAD - VRAM Data Read low byte
+ 			uint8_t returnValue = (uint8_t)_state.VramReadBuffer;
+-			_emu->ProcessPpuRead<CpuType::Snes>(GetVramAddress(), returnValue, MemoryType::SnesVideoRam);
+ 			if(!_state.VramAddrIncrementOnSecondReg) {
+ 				UpdateVramReadBuffer();
+ 				_state.VramAddress = (_state.VramAddress + _state.VramIncrementValue) & 0x7FFF;
+@@ -1872,7 +1880,6 @@
+ 		case 0x213A: {
+ 			//VMDATAHREAD - VRAM Data Read high byte
+ 			uint8_t returnValue = (uint8_t)(_state.VramReadBuffer >> 8);
+-			_emu->ProcessPpuRead<CpuType::Snes>(GetVramAddress() + 1, returnValue, MemoryType::SnesVideoRam);
+ 			if(_state.VramAddrIncrementOnSecondReg) {
+ 				UpdateVramReadBuffer();
+ 				_state.VramAddress = (_state.VramAddress + _state.VramIncrementValue) & 0x7FFF;

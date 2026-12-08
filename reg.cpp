@@ -1,7 +1,114 @@
 #include "65816.hpp"
+#include "snes_reset.hpp"
+#include "snes_io.hpp"
 #include <typeinf.hpp>
 #include <search.hpp>
+#include <idd.hpp>
 #include <algorithm>
+
+static int make_bank_icon(const char* color, const char* drawing) {
+  if (!is_idaq()) return -1;
+  qstring svg;
+  svg.sprnt("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'>"
+            "<rect x='1' y='1' width='18' height='18' rx='4' fill='%s'/>"
+            "<g fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'>"
+            "%s</g></svg>", color, drawing);
+  return load_custom_icon(svg.c_str(), unsigned(svg.length()), "svg");
+}
+
+static qstring bank_target_text(ea_t base, ea_t immediate) {
+  qstring result;
+  if (base == BADADDR) return qstring("unavailable");
+  const ea_t target = use_mapping(base | immediate);
+  result.sprnt("$%06llX", (unsigned long long)target);
+  const qstring name = get_visible_name(target);
+  if (!name.empty()) result.cat_sprnt(" -> %s", name.c_str());
+  else if (!is_mapped(target)) result.append(" (unmapped)");
+  return result;
+}
+
+static bool has_bank_menu_operand(const insn_t& insn) {
+  if (insn.Op1.type == o_imm) return true;
+  const auto mode = static_cast<M>(insn.insnpref);
+  return insn.Op1.type == o_mem && (mode == M::Absd || mode == M::Abx || mode == M::Aby);
+}
+
+struct operand_segment_chooser_t final : chooser_t {
+  ea_t value;
+  static const int widths[2];
+  static const char* const headers[2];
+  explicit operand_segment_chooser_t(ea_t v)
+    : chooser_t(CH_MODAL | CH_KEEP, 2, widths, headers, "Select offset bank"), value(v) {}
+  size_t idaapi get_count() const override { return get_segm_qty(); }
+  void idaapi get_row(qstrvec_t* cols, int*, chooser_item_attrs_t*, size_t n) const override {
+    segment_info_t seg;
+    if (get_segment_info_by_num(&seg, int(n), GSI_NAME)) {
+      (*cols)[0] = seg.get_name();
+      (*cols)[1] = bank_target_text(seg.start_ea, value);
+    }
+  }
+};
+const int operand_segment_chooser_t::widths[] = {18, 38};
+const char* const operand_segment_chooser_t::headers[] = {"Segment", "Target"};
+
+struct operand_bank_choice_t final : action_handler_t {
+  ea_t ea, base;
+  set_offset_bank_mode_t mode;
+  operand_bank_choice_t(ea_t ea_, ea_t base_, set_offset_bank_mode_t mode_) : ea(ea_), base(base_), mode(mode_) {}
+  action_state_t idaapi update(action_update_ctx_t*) override {
+    return mode == set_offset_bank_mode_t::SOB_SELECT || mode == set_offset_bank_mode_t::SOB_CUSTOM || base != BADADDR
+        ? AST_ENABLE_ALWAYS : AST_DISABLE_ALWAYS;
+  }
+  int idaapi activate(action_activation_ctx_t*) override {
+    insn_t insn;
+    if (decode_insn(&insn, ea) <= 0 || !has_bank_menu_operand(insn)) return 0;
+    ea_t chosen = base;
+    if (mode == set_offset_bank_mode_t::SOB_SELECT) {
+      operand_segment_chooser_t chooser(insn.Op1.value);
+      const ssize_t index = chooser.choose();
+      segment_info_t seg;
+      if (index < 0 || !get_segment_info_by_num(&seg, int(index), 0)) return 0;
+      chosen = seg.start_ea;
+    } else if (mode == set_offset_bank_mode_t::SOB_CUSTOM) {
+      if (!ask_addr(&chosen, "Enter specific value offset") || !is_mapped(chosen)) return 0;
+      const qstring preview = bank_target_text(chosen, insn.Op1.value);
+      if (ask_yn(ASKBTN_YES, "Apply custom bank offset to %s?", preview.c_str()) != ASKBTN_YES) return 0;
+    }
+    if (chosen == BADADDR) return 0;
+    apply_offset_bank(ea, 0, chosen, insn.size - insn.Op1.offb);
+    return 1;
+  }
+};
+
+void populate_operand_banks(TPopupMenu* popup, const action_activation_ctx_t& ctx) {
+  insn_t insn;
+  if (!is_code(get_flags(ctx.cur_ea)) || decode_insn(&insn, ctx.cur_ea) <= 0 || !has_bank_menu_operand(insn)) return;
+  using Mode = set_offset_bank_mode_t;
+  char anchor[MAXSTR];
+  numop2str(anchor, sizeof(anchor), insn.ea, 0, insn.Op1.value, insn.size - insn.Op1.offb, 10);
+  auto add = [&](const char* label, Mode mode, const char* action, ea_t base = BADADDR) {
+    qstring text(label);
+    if (mode != Mode::SOB_SELECT && mode != Mode::SOB_CUSTOM) {
+      if (base == BADADDR) text.sprnt("Unavailable (%s)", label);
+      else text.sprnt("%s (%s)", bank_target_text(base, insn.Op1.value).c_str(), label);
+    }
+    // Show the user's current binding without registering another handler for the shortcut.
+    qstring shortcut;
+    if (get_action_shortcut(&shortcut, action) && !shortcut.empty())
+      text.cat_sprnt("\t%s", shortcut.c_str());
+    int icon = -1;
+    get_action_icon(action, &icon);
+    auto* handler = new operand_bank_choice_t(ctx.cur_ea, base, mode);
+    const action_desc_t desc = DYNACTION_DESC_LITERAL(text.c_str(), handler, nullptr, nullptr, icon);
+    attach_dynamic_action_to_popup(nullptr, popup, desc, anchor, SETMENU_INS);
+  };
+  add("Current Bank", Mode::SOB_CURRENT, set_cur_offset_bank_action_name, current_offset_bank(ctx.cur_ea));
+  add("WRAM", Mode::SOB_WRAM, set_wram_offset_bank_action_name, wram_offset_bank());
+  add("Absolute Address", Mode::SOB_ZERO, set_zero_offset_bank_action_name, zero_offset_bank());
+  add("Select base bank...", Mode::SOB_SELECT, set_sel_offset_bank_action_name);
+  add("Specify custom base address...", Mode::SOB_CUSTOM, set_cust_offset_bank_action_name);
+  attach_action_to_popup(ctx.widget, popup, nullptr, anchor, SETMENU_INS);
+}
 
 int data_id;
 
@@ -153,6 +260,8 @@ void m65816_t::convert_new_tbytes() {
   }
 }
 
+static constexpr uchar data24_ref_tag = 'j'; // keyed by the local type member id
+
 ssize_t idaapi known_regs_listener_t::on_event(ssize_t code, va_list va) {
   if (pm == nullptr) {
     return 0;
@@ -174,6 +283,10 @@ ssize_t idaapi known_regs_listener_t::on_event(ssize_t code, va_list va) {
     const char* udtname = va_arg(va, const char*);
     pm->apply_data24_repr(udtname);
   } break;
+  case idb_event::lt_udm_deleted:
+    (void)va_arg(va, const char*);
+    helper.supdel(va_arg(va, tid_t), data24_ref_tag);
+    break;
   case idb_event::lt_udm_changed: {
     const char* udtname = va_arg(va, const char*);
     pm->apply_data24_repr(udtname);
@@ -246,19 +359,47 @@ static bool idaapi print_data24(void* ud, qstring* out, const void* value, asize
   return true;
 }
 
-static bool idaapi print_offset24(void* ud, qstring* out, const void* value, asize_t, ea_t current_ea, int operand_num, int) {
-  if (out != nullptr) {
-    uint32_t val = data24_value((const uint8_t*)value);
-    ea_t target = data24_target(val);
-
-    qstring name;
-    if (target != BADADDR && get_name_expr(&name, current_ea, operand_num, target, target) > 0) {
-      out->append(name);
-    }
-    else {
-      out->cat_sprnt("$%06X", val);
+ea_t format_offset24(qstring* out, ea_t ea, int n, uint32_t value, const refinfo_t* member_ref) {
+  refinfo_t ri;
+  if (!member_ref && ea != BADADDR) {
+    ea_t head = get_item_head(ea);
+    if (is_struct(get_flags(head))) {
+      tinfo_t tif;
+      opinfo_t oi;
+      if ((get_opinfo(&oi, head, 0, get_flags(head)) && tif.get_type_by_tid(oi.tid)) || get_tinfo(&tif, head)) {
+        size_t idx = 0;
+        size_t size = tif.get_size();
+        if (size && size != BADSIZE) {
+          tinfo_t parent = tif.get_innermost_udm(((ea - head) % size) * 8, &idx);
+          if (parent.is_udt() && helper.supval(parent.get_udm_tid(idx), &ri, sizeof(ri), data24_ref_tag) == sizeof(ri))
+            member_ref = &ri;
+        }
+      }
     }
   }
+  if (!member_ref && ea != BADADDR && get_refinfo(&ri, ea, n)) member_ref = &ri;
+  ea_t address = value;
+  adiff_t delta = 0;
+  if (member_ref) {
+    delta = member_ref->tdelta;
+    if (member_ref->base != BADADDR) address += member_ref->base;
+  }
+  ea_t target = member_ref && member_ref->target != BADADDR
+    ? member_ref->target : data24_target(uint32_t(address - delta) & 0xFFFFFF);
+  if (out) {
+    qstring name;
+    if (target != BADADDR && get_name_expr(&name, ea, n, target, target, 0) > 0) {
+      out->append(name);
+      if (delta) out->cat_sprnt("%c$%X", delta < 0 ? '-' : '+', uint32_t(delta < 0 ? -delta : delta));
+    } else {
+      out->cat_sprnt("$%06X", uint32_t(address) & 0xFFFFFF);
+    }
+  }
+  return target;
+}
+
+static bool idaapi print_offset24(void*, qstring* out, const void* value, asize_t, ea_t ea, int n, int) {
+  format_offset24(out, ea, n, data24_value((const uint8_t*)value));
   return true;
 }
 
@@ -280,7 +421,7 @@ static void idaapi analyze_offset24(void* ud, ea_t current_ea, int operand_num) 
     if (get_bytes(b3, 3, ea) != 3) {
       break;
     }
-    ea_t target = data24_target(data24_value(b3));
+    ea_t target = format_offset24(nullptr, head, operand_num, data24_value(b3));
     if (target != BADADDR) {
       add_dref(head, target, dr_O);
     }
@@ -331,6 +472,7 @@ static bool toggle_data24_member(tinfo_t& tif, int idx, const udm_t& udm) {
   if (tif.set_udm_repr(idx, repr) != TERR_OK) {
     return false;
   }
+  helper.supdel(tif.get_udm_tid(idx), data24_ref_tag);
   qstring tname;
   tif.get_type_name(&tname);
   msg("%s.%s: %s (all instances)\n", tname.c_str(), udm.name.c_str(), is_offset ? "24-bit number" : "24-bit offset");
@@ -622,6 +764,31 @@ void m65816_t::ensure_data24_typedef() {
   }
 }
 
+// The custom format prints instance values, but IDA only prints its name in
+// a declaration. Put the signed delta on the member alongside its own comment.
+static qstring data24_delta_note(adiff_t delta) {
+  qstring note;
+  if (delta) note.sprnt("data24 offset delta %+" FMT_EA "d", delta);
+  return note;
+}
+
+static void show_data24_delta(tinfo_t& tif, size_t idx, const udm_t& member,
+                              adiff_t previous, adiff_t current) {
+  if (!previous && !current) return;
+  qstring comment = member.cmt;
+  qstring old = data24_delta_note(previous);
+  if (!old.empty()) {
+    if (comment == old) comment.clear();
+    else if (comment.starts_with((old + "\n").c_str())) comment.remove(0, old.length() + 1);
+  }
+  qstring note = data24_delta_note(current);
+  if (!note.empty()) {
+    if (!comment.empty()) note.append('\n');
+    comment.insert(0, note);
+  }
+  if (comment != member.cmt) tif.set_udm_cmt(idx, comment.c_str(), member.is_regcmt());
+}
+
 // 3-byte _TBYTE fields (created by the D carousel, or declared as _TBYTE) become data24_t, and fields without
 // a representation get the number one: "data24_t ptr;" becomes "data24_t ptr __custom(d24,number);" (O on a field in an instance
 // switches it to "__custom(d24,offset)").
@@ -641,10 +808,29 @@ void m65816_t::apply_data24_repr(const char* udtname) {
   in_data24_repr = true;
   for (size_t i = 0; i < udt.size(); i++) {
     const udm_t& udm = udt[i];
+    tid_t tid = tif.get_udm_tid(i);
+    refinfo_t saved;
+    bool has_ref = tid != BADADDR && helper.supval(tid, &saved, sizeof(saved), data24_ref_tag) == sizeof(saved);
+    adiff_t previous = has_ref ? saved.tdelta : 0;
     if (!udm.type.is_tbyte() || udm.type.get_size() != 3) {
+      if (has_ref) {
+        show_data24_delta(tif, i, udm, previous, 0);
+        helper.supdel(tid, data24_ref_tag);
+      }
       continue;
     }
     value_repr_t repr = udm.repr;
+    if (repr.is_offset()) {
+      // FRB_OFFSET formats _TBYTE as floating point. Its union cannot hold
+      // both refinfo and a custom printer, so keep refinfo on the member.
+      if (tid != BADADDR && helper.supset(tid, &repr.ri, sizeof(repr.ri), data24_ref_tag)) {
+        saved = repr.ri;
+        has_ref = true;
+        repr.set_vtype(FRB_CUSTOM);
+        repr.cd.dtid = (int16)data24_id;
+        repr.cd.fid = (int16)data24_off_fid;
+      }
+    }
     if (repr.get_vtype() == 0) {
       repr.set_vtype(FRB_CUSTOM);
       repr.cd.dtid = (int16)data24_id;
@@ -656,11 +842,31 @@ void m65816_t::apply_data24_repr(const char* udtname) {
     if (have_data24 && !is_typedef) {
       tif.set_udm_type(i, data24, 0, &repr);
     }
-    else if (udm.repr.get_vtype() == 0) {
+    else if (repr.get_vtype() != udm.repr.get_vtype()) {
       tif.set_udm_repr(i, repr);
+    }
+    if (has_ref) {
+      bool offset = repr.get_vtype() == FRB_CUSTOM && repr.cd.dtid == data24_id && repr.cd.fid == data24_off_fid;
+      show_data24_delta(tif, i, udm, previous, offset ? saved.tdelta : 0);
+      if (!offset) helper.supdel(tid, data24_ref_tag);
     }
   }
   in_data24_repr = false;
+}
+
+// A positive mask branches on set, a negative mask branches on clear.
+static int branch_condition(uint16 itype) {
+  switch (itype) {
+  case M65816_bcc: return -Carry;
+  case M65816_bcs: return Carry;
+  case M65816_bne: return -Zero;
+  case M65816_beq: return Zero;
+  case M65816_bpl: return -Negative;
+  case M65816_bmi: return Negative;
+  case M65816_bvc: return -Overflow;
+  case M65816_bvs: return Overflow;
+  default: return 0;
+  }
 }
 
 ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
@@ -699,13 +905,23 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     );
     inf_set_af2(0);
 
-    bool exists = helper.create("$ 65816");
+    bool exists = helper.create(snes_processor_node);
 
     update_action_state("OpOffset", action_state_t::AST_DISABLE_ALWAYS);
     update_action_state("OpOffsetCs", action_state_t::AST_DISABLE_ALWAYS);
     update_action_state("OpenXrefsTree", action_state_t::AST_DISABLE_ALWAYS);
 
     register_action(switch_bitmode_action);
+    set_cur_offset_bank_action.icon = make_bank_icon("#356990",
+      "<path d='M4 5h11v10H4z M6 8l4 2-4 2z'/>");
+    set_wram_offset_bank_action.icon = make_bank_icon("#27745a",
+      "<rect x='5' y='6' width='10' height='8' rx='1'/><path d='M7 4v2m3-2v2m3-2v2M7 14v2m3-2v2m3-2v2'/>");
+    set_zero_offset_bank_action.icon = make_bank_icon("#924d36",
+      "<circle cx='10' cy='10' r='4.5'/><path d='M10 3v4m0 6v4M3 10h4m6 0h4'/>");
+    set_sel_offset_bank_action.icon = make_bank_icon("#65549b",
+      "<path d='M4 6h2m3 0h7M4 10h2m3 0h6M4 14l2 2 4-4'/>");
+    set_cust_offset_bank_action.icon = make_bank_icon("#806123",
+      "<path d='M5 12l8-8 3 3-8 8-4 1z M11 6l3 3'/>");
     register_action(set_cur_offset_bank_action);
     register_action(set_sel_offset_bank_action);
     register_action(set_wram_offset_bank_action);
@@ -738,6 +954,9 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     unregister_action(set_wram_offset_bank_action_name);
     unregister_action(set_zero_offset_bank_action_name);
     unregister_action(set_cust_offset_bank_action_name);
+    for (int icon : {set_cur_offset_bank_action.icon, set_wram_offset_bank_action.icon,
+                     set_zero_offset_bank_action.icon, set_sel_offset_bank_action.icon, set_cust_offset_bank_action.icon})
+      if (icon > 0) free_custom_icon(icon);
     unhook_event_listener(HT_IDB, &known_regs_listener);
     if (idle_timer != nullptr) {
       unregister_timer(idle_timer);
@@ -771,16 +990,23 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
   } break;
   case processor_t::ev_is_cond_insn: {
     const auto* insn = va_arg(va, const insn_t*);
-    return (
-      insn->itype == M65816_bpl ||
-      insn->itype == M65816_bmi ||
-      insn->itype == M65816_bvc ||
-      insn->itype == M65816_bvs ||
-      insn->itype == M65816_bcc ||
-      insn->itype == M65816_bcs ||
-      insn->itype == M65816_bne ||
-      insn->itype == M65816_beq
-      ) ? 1 : -1;
+    return branch_condition(insn->itype) ? 1 : -1;
+  } break;
+  case processor_t::ev_next_exec_insn: {
+    auto* target = va_arg(va, ea_t*);
+    ea_t ea = va_arg(va, ea_t);
+    (void)va_arg(va, int);
+    auto* getreg = va_arg(va, processor_t::regval_getter_t*);
+    auto* regs = va_arg(va, const regval_t*);
+    insn_t insn;
+    if (!getreg || !regs || decode_insn(&insn, ea) <= 0) return 0;
+    int condition = branch_condition(insn.itype);
+    if (!condition) return 0;
+    const regval_t& p = getreg("P", regs);
+    if (p.rvtype != RVT_INT) return 0;
+    bool taken = condition > 0 ? (p.ival & condition) != 0 : (p.ival & -condition) == 0;
+    *target = taken ? use_mapping(insn.Op1.addr) : BADADDR;
+    return 1;
   } break;
   case processor_t::ev_is_ret_insn: {
     const auto* insn = va_arg(va, const insn_t*);
@@ -844,12 +1070,24 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
   } break;
   case processor_t::ev_ending_undo:
   case processor_t::ev_oldfile: {
+    if (msgid == processor_t::ev_oldfile) {
+      char format[128];
+      get_file_type_name(format, sizeof(format));
+      if (strcmp(format, "SNES ROM (snes_ida)") == 0) {
+        register_snes_reset_handler();
+        snes_io::apply();
+      }
+    }
     load_from_idb();
     ensure_data24_typedef();
+    for (uint32 i = 1, limit = get_ordinal_limit(); i < limit; ++i) {
+      qstring name(get_numbered_type_name(nullptr, i));
+      if (!name.empty()) apply_data24_repr(name.c_str());
+    }
     setup_data_carousel();
   } break;
   case processor_t::ev_privrange_changed: {
-    helper.create("$ 65816");
+    helper.create(snes_processor_node);
   } break;
   case processor_t::ev_out_data: {
     outctx_t* ctx = va_arg(va, outctx_t*);

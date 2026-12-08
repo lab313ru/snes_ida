@@ -1,6 +1,8 @@
 # snes_ida
 SNES Carts Loader + IDA Pro new 65816 proc module
 
+The [MesenCE SNES debugger for IDA 9.5](snes_debugger/README.md) adds live CPU debugging on Windows and Linux x86-64. Open the SNES hardware viewers directly in Mesen.
+
 # Description
 
 These proc/ldr should make your reverse-engineering process of SNES games much easier. For now it's still in early beta state, but works somehow.
