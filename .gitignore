@@ -11,3 +11,4 @@ snes_proc/**
 snes_tiles/**
 test_sources/**
 build/**
+ida_scripts/**
