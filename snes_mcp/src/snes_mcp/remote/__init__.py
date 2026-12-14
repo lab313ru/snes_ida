@@ -1,0 +1,1 @@
+"""The IDAPython module installed into IDA by the snes-mcp server (see snes_ops.py)."""

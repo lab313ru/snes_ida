@@ -1,6 +1,10 @@
 .vs/**
 .vscode/**
+/opencode.json
 *.pyc
+__pycache__/**
+*.egg-info/**
+snes_mcp/.venv/**
 releases/**
 snes_ldr/**
 snes_proc/**

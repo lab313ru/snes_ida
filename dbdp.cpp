@@ -175,6 +175,7 @@ void apply_summary(state_t& st, const summary_t& s) {
 
 struct func_result_t {
 	summary_t summary;
+	bool complete = true;
 	std::map<ea_t, state_t> in_states; // state at the start of each reached instruction
 };
 
@@ -191,6 +192,7 @@ public:
 	size_t store();
 
 private:
+	bool called_with_zero_d(ea_t entry, const func_result_t& fn) const;
 	void transfer(const insn_t& insn, state_t& st, bool& is_return, bool& stop, func_result_t& res);
 };
 
@@ -459,6 +461,7 @@ const func_result_t& propagator_t::analyze(ea_t func_ea) {
 
 		insn_t insn;
 		if (!is_code(get_flags(ea)) || decode_insn(&insn, ea) <= 0) {
+			res.complete = false;
 			continue;
 		}
 
@@ -508,23 +511,157 @@ const func_result_t& propagator_t::analyze(ea_t func_ea) {
 		}
 	}
 
+	if (!work.empty()) {
+		res.complete = false;
+	}
+	if (!res.complete) {
+		res.summary = summary_t::unknown();
+	}
 	in_progress[func_ea] = false;
 	return results[func_ea] = std::move(res);
+}
+
+// Use only the current symbolic pass. Never feed an inherited value back
+// into a call summary or use a static tag from an earlier analysis.
+bool propagator_t::called_with_zero_d(ea_t entry, const func_result_t& fn) const {
+	if (!fn.complete || vector_entries.count(entry) || entry == reset_entry) {
+		return false;
+	}
+	bool called = false;
+	xrefblk_t xb;
+	for (bool ok = xb.first_to(entry, XREF_ALL); ok; ok = xb.next_to()) {
+		if (!xb.iscode || (xb.type != fl_CN && xb.type != fl_CF) || xb.user) {
+			return false;
+		}
+		uint8_t op = get_byte(xb.from);
+		if (op != 0x20 && op != 0x22) { // direct JSR / JSL only
+			return false;
+		}
+		auto caller = results.find(get_func_start(xb.from));
+		if (caller == results.end() || caller->first == entry || !caller->second.complete) {
+			return false;
+		}
+		auto site = caller->second.in_states.find(xb.from);
+		if (site == caller->second.in_states.end() || site->second.d != val_t::cnst(0)) {
+			return false;
+		}
+		called = true;
+	}
+	if (!called) {
+		return false;
+	}
+	// Other entry paths (including pointers into the body) invalidate the proof.
+	for (const auto& item : fn.in_states) {
+		ea_t ea = item.first;
+		if (ea == entry) continue;
+		for (bool ok = xb.first_to(ea, XREF_ALL); ok; ok = xb.next_to()) {
+			if (!xb.iscode || xb.user || (xb.type != fl_F && xb.type != fl_JN && xb.type != fl_JF)
+				|| !fn.in_states.count(xb.from)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+// Observations are local evidence only. Keep them out of symbolic call summaries.
+// A join becomes eligible only after every incoming edge has been accounted for.
+// Unseeded cycles therefore stay unknown.
+struct evidence_t {
+	val_t d, db, pb;
+};
+
+static std::map<ea_t, evidence_t> infer_registers(ea_t entry, const func_result_t& fn) {
+	std::map<ea_t, evidence_t> inferred, outgoing;
+	std::deque<ea_t> work;
+	if (!fn.complete) return inferred;
+
+	auto publish = [&](ea_t ea, evidence_t r, bool observed) {
+		const state_t& st = fn.in_states.at(ea);
+		auto constrain = [&](val_t& v, uchar tag, val_t local) {
+			if (v.kind != VK_CONST) return;
+			uint16_t value;
+			known_reg_src_t src;
+			if ((local.kind == VK_CONST && local != v)
+				|| (ea_get_stored_reg(ea, tag, &value, &src)
+					&& src != KRS_STATIC && src != KRS_INFERRED
+					&& (src == KRS_CDL_SAME_TARGET || value != v.v)))
+				v = val_t::unk();
+		};
+		constrain(r.d, DIRECT_PAGE_TAG, st.d);
+		constrain(r.db, DATA_BANK_TAG, st.db);
+		constrain(r.pb, PROGRAM_BANK_TAG, st.pb);
+		if (!observed) inferred.emplace(ea, r);
+		switch (get_db_byte(ea)) {
+		case 0x00: case 0x02: case 0x20: case 0x22: case 0xFC: // traps, calls
+		case 0x40: case 0x60: case 0x6B: case 0xDB: // returns, stop
+		case 0x5C: case 0x6C: case 0x7C: case 0xDC: // long or indirect jumps
+			return;
+		case 0x5B: case 0x2B: r.d = val_t::unk(); break; // TCD, PLD
+		case 0xAB: case 0x44: case 0x54: r.db = val_t::unk(); break; // PLB, MVP, MVN
+		}
+		if (r.d.kind || r.db.kind || r.pb.kind) {
+			outgoing.emplace(ea, r);
+			work.push_back(ea);
+		}
+	};
+	for (const auto& item : fn.in_states) {
+		ea_t ea = item.first;
+		uint64_t obs = helper.altval_ea(ea, MESEN_REG_TAG);
+		if ((obs >> 59) != (MESEN_REG_MARKER >> 59) || uint8_t(obs >> 24) != get_db_byte(ea)
+			|| get_fchunk_start(ea) != entry) continue;
+		publish(ea, {
+			obs & MESEN_D_MIXED ? val_t::unk() : val_t::cnst(uint16_t(obs >> 32)),
+			obs & MESEN_DB_MIXED ? val_t::unk() : val_t::cnst(uint8_t(obs >> 48)),
+			obs & MESEN_PB_MIXED ? val_t::unk() : val_t::cnst(uint8_t(obs >> 16))
+		}, true);
+	}
+	while (!work.empty()) {
+		ea_t pred = work.front();
+		work.pop_front();
+		xrefblk_t edge;
+		for (bool ok = edge.first_from(pred, XREF_CODE); ok; ok = edge.next_from()) {
+			ea_t ea = edge.to;
+			if (ea == entry || !fn.in_states.count(ea) || outgoing.count(ea) || inferred.count(ea)
+				|| helper.altval_ea(ea, MESEN_REG_TAG) || get_fchunk_start(ea) != entry) continue;
+			xrefblk_t in;
+			bool ready = false;
+			evidence_t r;
+			for (bool more = in.first_to(ea, XREF_ALL); more; more = in.next_to()) {
+				auto it = outgoing.find(in.from);
+				if (!in.iscode || in.user || (in.type != fl_F && in.type != fl_JN)
+					|| it == outgoing.end()) {
+					ready = false;
+					break;
+				}
+				const auto& p = it->second;
+				r = ready ? evidence_t{join(r.d, p.d), join(r.db, p.db), join(r.pb, p.pb)} : p;
+				ready = true;
+			}
+			if (ready) publish(ea, r, false);
+		}
+	}
+	return inferred;
 }
 
 size_t propagator_t::store() {
 	size_t changed = 0;
 
-	auto update = [&](ea_t ea, uchar tag, const val_t& v, uint16_t mask) {
+	auto update = [&](ea_t ea, uchar tag, val_t v, uint16_t mask, val_t fallback) {
+		known_reg_src_t desired = KRS_STATIC;
+		if (v.kind != VK_CONST) {
+			v = fallback;
+			desired = KRS_INFERRED;
+		}
 		uint16_t cur;
 		known_reg_src_t src;
-		bool has = ea_get_known_reg(ea, tag, &cur, &src);
-		if (has && src != KRS_STATIC) {
+		bool has = ea_get_stored_reg(ea, tag, &cur, &src);
+		if (has && src != KRS_STATIC && src != KRS_INFERRED) {
 			return; // CDL / manual values are never overwritten
 		}
 		if (v.kind == VK_CONST) {
-			if (!has || cur != (v.v & mask)) {
-				ea_set_known_reg(ea, tag, v.v & mask, KRS_STATIC);
+			if (!has || src != desired || cur != (v.v & mask)) {
+				ea_set_known_reg(ea, tag, v.v & mask, desired);
 				plan_ea(ea);
 				changed++;
 			}
@@ -538,11 +675,23 @@ size_t propagator_t::store() {
 
 	std::set<ea_t> visited;
 	for (auto& fr : results) {
+		auto inferred = infer_registers(fr.first, fr.second);
+		bool checked = false, zero_d = false;
 		for (auto& is : fr.second.in_states) {
 			visited.insert(is.first);
-			update(is.first, DATA_BANK_TAG, is.second.db, 0xFF);
-			update(is.first, DIRECT_PAGE_TAG, is.second.d, 0xFFFF);
-			update(is.first, PROGRAM_BANK_TAG, is.second.pb, 0xFF);
+			auto it = inferred.find(is.first);
+			evidence_t r = it == inferred.end() ? evidence_t{} : it->second;
+			update(is.first, DATA_BANK_TAG, is.second.db, 0xFF, r.db);
+			val_t d = is.second.d;
+			if (d.kind == VK_ENTRY && m65816_OpMode[get_byte(is.first)] == M::Dp) {
+				if (!checked) {
+					zero_d = called_with_zero_d(fr.first, fr.second);
+					checked = true;
+				}
+				if (zero_d) d = val_t::cnst(0);
+			}
+			update(is.first, DIRECT_PAGE_TAG, d, 0xFFFF, r.d);
+			update(is.first, PROGRAM_BANK_TAG, is.second.pb, 0xFF, r.pb);
 		}
 	}
 
@@ -553,7 +702,7 @@ size_t propagator_t::store() {
 			ea_t ea = node2ea(idx);
 			uint16_t v;
 			known_reg_src_t src;
-			if (visited.count(ea) == 0 && ea_get_known_reg(ea, tag, &v, &src) && src == KRS_STATIC) {
+			if (visited.count(ea) == 0 && ea_get_stored_reg(ea, tag, &v, &src) && (src == KRS_STATIC || src == KRS_INFERRED)) {
 				stale.push_back(ea);
 			}
 		}

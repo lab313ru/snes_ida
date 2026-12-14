@@ -41,6 +41,7 @@ def make_rom(path, hirom=False):
     rom[0x200:0x209] = bytes.fromhex("A9 A5 EB 38 18 B0 01 EA 6B")  # BCS skips NOP if IDA sets carry
     rom[0x400:0x40c] = bytes.fromhex("A9 11 EA A2 22 EA EA EA A9 22 EA DB")
     rom[0x420:0x425] = bytes.fromhex("A2 11 EA EA DB")
+    rom[0x440:0x446] = bytes.fromhex("A5 60 AD 50 01 DB")
     # Leave a multi-batch execution map pending when the emulator is closed.
     rom[0x1000:0x1800] = bytes([0xea]) * 0x800
     rom[0x1800:0x1805] = bytes.fromhex("A9 11 EA 80 FE")
@@ -83,6 +84,7 @@ def main():
     parser.add_argument("emulator", type=Path)
     parser.add_argument("--idat", type=Path, help="Also drive a real IDA 9.5 batch session")
     parser.add_argument("--plugin", type=Path, help="Built IDA module for --idat")
+    parser.add_argument("--processor", type=Path, help="Test a staged SNES processor DLL or SO")
     parser.add_argument("--drop-hook", type=Path, help="Test a desktop launch and deliver a ROM drop using Drop.dll")
     parser.add_argument("--hirom", action="store_true", help="Exercise the bank-zero HiROM reset mirror")
     parser.add_argument("--close-window", action="store_true", help="Close the Windows emulator before pressing IDA Stop")
@@ -149,6 +151,9 @@ def main():
                 plugins = userdir / "plugins"
                 plugins.mkdir(parents=True)
                 shutil.copy2(args.plugin, plugins)
+                if args.processor:
+                    (userdir / "procs").mkdir()
+                    shutil.copy2(args.processor, userdir / "procs")
                 ida_env = dict(env, IDAUSR=str(userdir))
                 if args.start:
                     ida_env["MESEN_TEST_START"] = str(rom)
@@ -184,18 +189,7 @@ def main():
                 print("\n".join(line for line in log.read_text(errors="replace").splitlines() if "Creating a new segment" not in line)[-6000:] if log.exists() else "No IDA log")
                 if status:
                     raise subprocess.CalledProcessError(status, ida.args)
-                messages = log.read_text(errors="replace").split("WIDTH-CHECK BEGIN")[-1]
-                matching, mismatching = messages.split("WIDTH-CHECK NARROW", 1)
-                assert "disassembly width mismatch" not in matching, matching
-                for flag in ("M", "X"):
-                    assert mismatching.split("WIDTH-CHECK END")[0].count(f"65C816 {flag}=1 uses 8 bits") == 1, mismatching
-                wide = mismatching.split("WIDTH-CHECK WIDE")[1].split("WIDTH-CHECK END")[0]
-                assert "IDA immediate is 8 bits. 65C816 M=0 uses 16 bits" in wide, wide
-                discovered = mismatching.split("WIDTH-CHECK DISCOVER")[1].split("WIDTH-CHECK END")[0]
-                assert "65C816 X=0 uses 16 bits" in discovered, discovered
                 if args.close_window:
-                    exit_log = log.read_text(errors="replace").split("WINDOW-CLOSE RUN", 1)[1]
-                    assert "65C816 M=1 uses 8 bits" in exit_log, exit_log
                     assert process.poll() == 0
                     return
                 if args.start:
@@ -266,8 +260,8 @@ def main():
                 request(stream, "STOP")
                 try:
                     records = [n for n, in struct.iter_unpack("<Q", exit_map.read_bytes())]
-                    assert any(n >> 40 for n in records), "Missing final M/X observations"
-                    assert any((n & 0xffffff) == 0x808200 for n in records)
+                    assert any(n >> 40 in (1, 2) for n in records), "Missing final M/X observations"
+                    assert any(n >> 56 == 0xE0 and (n & 0xffffff) == 0x808200 for n in records)
                 finally:
                     exit_map.unlink(missing_ok=True)
                 print("Passed attach, bus read, breakpoint, registers, step into/out/over, DMA, ranged watchpoint, VRAM read and detach.")

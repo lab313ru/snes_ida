@@ -44,12 +44,22 @@ struct operand_segment_chooser_t final : chooser_t {
     segment_info_t seg;
     if (get_segment_info_by_num(&seg, int(n), GSI_NAME)) {
       (*cols)[0] = seg.get_name();
-      (*cols)[1] = bank_target_text(seg.start_ea, value);
+      if (value == BADADDR) (*cols)[1].sprnt("Base $%06llX", (unsigned long long)seg.start_ea);
+      else (*cols)[1] = bank_target_text(seg.start_ea, value);
     }
   }
 };
 const int operand_segment_chooser_t::widths[] = {18, 38};
 const char* const operand_segment_chooser_t::headers[] = {"Segment", "Target"};
+
+// The stock segment dialog can retain the original selection on Ctrl+End
+// and return that row on Enter. An offset has exactly one base.
+ea_t choose_offset_bank(ea_t value, ea_t initial) {
+  operand_segment_chooser_t chooser(value);
+  const int row = initial == BADADDR ? 0 : get_segm_num(initial);
+  const ssize_t index = chooser.choose(row < 0 ? 0 : row);
+  return index < 0 ? BADADDR : get_segment_ea_by_num(int(index));
+}
 
 struct operand_bank_choice_t final : action_handler_t {
   ea_t ea, base;
@@ -64,11 +74,7 @@ struct operand_bank_choice_t final : action_handler_t {
     if (decode_insn(&insn, ea) <= 0 || !has_bank_menu_operand(insn)) return 0;
     ea_t chosen = base;
     if (mode == set_offset_bank_mode_t::SOB_SELECT) {
-      operand_segment_chooser_t chooser(insn.Op1.value);
-      const ssize_t index = chooser.choose();
-      segment_info_t seg;
-      if (index < 0 || !get_segment_info_by_num(&seg, int(index), 0)) return 0;
-      chosen = seg.start_ea;
+      chosen = choose_offset_bank(insn.Op1.value, current_offset_bank(ea));
     } else if (mode == set_offset_bank_mode_t::SOB_CUSTOM) {
       if (!ask_addr(&chosen, "Enter specific value offset") || !is_mapped(chosen)) return 0;
       const qstring preview = bank_target_text(chosen, insn.Op1.value);
@@ -260,6 +266,13 @@ void m65816_t::convert_new_tbytes() {
   }
 }
 
+// IDA is still creating the item during make_data. Finish after the action
+// so a second keystroke (especially O) sees the actual custom type.
+void finish_data_action() {
+  auto* pm = GET_MODULE_DATA(m65816_t);
+  if (pm && !pm->new_tbytes.empty()) pm->convert_new_tbytes();
+}
+
 static constexpr uchar data24_ref_tag = 'j'; // keyed by the local type member id
 
 ssize_t idaapi known_regs_listener_t::on_event(ssize_t code, va_list va) {
@@ -281,7 +294,7 @@ ssize_t idaapi known_regs_listener_t::on_event(ssize_t code, va_list va) {
   } break;
   case idb_event::lt_udm_created: {
     const char* udtname = va_arg(va, const char*);
-    pm->apply_data24_repr(udtname);
+    pm->refresh_struct_offsets(udtname);
   } break;
   case idb_event::lt_udm_deleted:
     (void)va_arg(va, const char*);
@@ -289,14 +302,14 @@ ssize_t idaapi known_regs_listener_t::on_event(ssize_t code, va_list va) {
     break;
   case idb_event::lt_udm_changed: {
     const char* udtname = va_arg(va, const char*);
-    pm->apply_data24_repr(udtname);
+    pm->refresh_struct_offsets(udtname);
   } break;
   case idb_event::local_types_changed: {
     local_type_change_t ltc = (local_type_change_t)va_arg(va, int);
     va_arg(va, uint32);
     const char* name = va_arg(va, const char*);
     if (ltc == LTC_ADDED || ltc == LTC_EDITED) {
-      pm->apply_data24_repr(name);
+      pm->refresh_struct_offsets(name);
     }
   } break;
   default:
@@ -316,12 +329,15 @@ int idaapi known_regs_timer_cb(void* ud) {
   return 500;
 }
 
-// 24-bit values stored in 3 bytes (little endian): the custom data type "d24" (the listing directive; "3" on a byte,
+// 24-bit values stored in 3 bytes (little endian): the custom data type "d24" ("3" on a byte,
 // or D). Two formats: "number" shows the value, "offset" shows the target name and creates a reference to it.
 // O switches between them (for a structure field: in the structure, i.e. in all its instances).
 // Structure fields use the "data24_t" type. It must be named differently from the custom data type: with the same
 // name IDA's parser loses the format of "__custom(...)" when a structure is edited as text.
 static const char data24_type_name[] = "d24";
+// IDA uses the same directive for display and file generation. Both the
+// temporary tbyte and the registered custom type share this keyword.
+static char data24_keyword[] = "d24";
 static const char data24_num_name[] = "number";
 static const char offset24_name[] = "offset";
 static const char data24_typedef_name[] = "data24_t";
@@ -337,7 +353,7 @@ static const data_type_t data24_type = {
   data24_type_name, // internal name of the data type
   "24-bit data", // menu name. If nullptr, the type won't be visible in the Edit menu
   "3", // hotkey
-  "d24", // keyword to use in the assembly listing
+  data24_keyword,
   3, // value size
   nullptr, // may_create_at? nullptr means the type can be created anywhere
   nullptr, // calc exact size for varsize
@@ -360,6 +376,11 @@ static bool idaapi print_data24(void* ud, qstring* out, const void* value, asize
 }
 
 ea_t format_offset24(qstring* out, ea_t ea, int n, uint32_t value, const refinfo_t* member_ref) {
+  // Check the stored bytes before applying a base, delta, or mirror mapping.
+  if (value == 0 || value == 0xFFFFFF) {
+    if (out) out->cat_sprnt("$%06X", value);
+    return BADADDR;
+  }
   refinfo_t ri;
   if (!member_ref && ea != BADADDR) {
     ea_t head = get_item_head(ea);
@@ -390,9 +411,22 @@ ea_t format_offset24(qstring* out, ea_t ea, int n, uint32_t value, const refinfo
     qstring name;
     if (target != BADADDR && get_name_expr(&name, ea, n, target, target, 0) > 0) {
       out->append(name);
-      if (delta) out->cat_sprnt("%c$%X", delta < 0 ? '-' : '+', uint32_t(delta < 0 ? -delta : delta));
+      // Include any mirror difference so the label expression encodes the original bus address.
+      adiff_t adjustment = adiff_t(address) - adiff_t(target);
+      if (adjustment)
+        out->cat_sprnt("%c$%X", adjustment < 0 ? '-' : '+', uint32_t(adjustment < 0 ? -adjustment : adjustment));
+      if (member_ref && member_ref->base != BADADDR && member_ref->base != 0) {
+        qstring base_name;
+        if (get_name_expr(&base_name, ea, n, member_ref->base, member_ref->base, 0) > 0) {
+          out->append("-(");
+          out->append(base_name);
+          out->append(")");
+        } else {
+          out->cat_sprnt("-$%X", uint32_t(member_ref->base));
+        }
+      }
     } else {
-      out->cat_sprnt("$%06X", uint32_t(address) & 0xFFFFFF);
+      out->cat_sprnt("$%06X", value);
     }
   }
   return target;
@@ -421,7 +455,7 @@ static void idaapi analyze_offset24(void* ud, ea_t current_ea, int operand_num) 
     if (get_bytes(b3, 3, ea) != 3) {
       break;
     }
-    ea_t target = format_offset24(nullptr, head, operand_num, data24_value(b3));
+    ea_t target = format_offset24(nullptr, current_ea, operand_num, data24_value(b3));
     if (target != BADADDR) {
       add_dref(head, target, dr_O);
     }
@@ -456,12 +490,82 @@ static const data_format_t offset24_format = {
   analyze_offset24, // analyze: creates the references
 };
 
+// A type has no segment. Defer the base calculation until IDA supplies the
+// address of the member in an instance, including when analyzing data xrefs.
+static int bank16_id = -1;
+static bool idaapi calc_bank16(ea_t* target, ea_t* base, ea_t from, const refinfo_t& ri, adiff_t value) {
+  // Test the stored word before bank mapping so nulls create no bank-base xref.
+  if (ri.is_ignore_zero() && uint16_t(value) == 0) return false;
+  if (from >= 0x1000000 || !is_mapped(from)) return false;
+  *base = from & 0xFF0000;
+  *target = get_data_target(uint32_t(from >> 16), uint16_t(value - ri.tdelta));
+  return *target != BADADDR && (ri.target == BADADDR || ri.target == *target);
+}
+
+static int idaapi print_bank16(qstring* out, qstring*, ea_t, int n, const refinfo_t&, ea_t from,
+                               adiff_t* value, ea_t* target, ea_t*, int flags) {
+  if (get_name_expr(out, from, n, *target, *target, flags) <= 0) return 0;
+  const int delta = int(uint16_t(*value)) - int(uint16_t(*target));
+  if (delta) out->cat_sprnt("%c$%X", delta < 0 ? '-' : '+', unsigned(delta < 0 ? -delta : delta));
+  return delta ? 2 : 1;
+}
+
+static const custom_refinfo_handler_t bank16_ref = {
+  sizeof(custom_refinfo_handler_t), "SNES_BANK16", "SNES word in current bank",
+  RHF_TGTOPT, print_bank16, calc_bank16, nullptr
+};
+
+static bool set_word_member(tinfo_t& tif, int idx, const udm_t& udm, set_offset_bank_mode_t mode) {
+  using Mode = set_offset_bank_mode_t;
+  value_repr_t repr;
+  qstring description;
+  if (mode == Mode::SOB_CURRENT) {
+    if (bank16_id < 0) return false;
+    const auto type = REFINFO_CUSTOM | bank16_id;
+    if (udm.repr.is_offset() && udm.repr.ri.type() == type) {
+      description = "16-bit number";
+    } else {
+      repr.set_vtype(FRB_OFFSET);
+      repr.ri.init(type | REFINFO_NOBASE, BADADDR);
+      description = "16-bit offset in each instance's bank";
+    }
+  } else {
+    // A type declaration has no address. Only the current-bank mode is dynamic.
+    ea_t base = udm.repr.is_offset() ? udm.repr.ri.base : BADADDR;
+    switch (mode) {
+      case Mode::SOB_WRAM: base = wram_offset_bank(); break;
+      case Mode::SOB_ZERO: base = 0; break;
+      case Mode::SOB_SELECT: {
+        base = choose_offset_bank(BADADDR, base);
+        break;
+      }
+      case Mode::SOB_CUSTOM:
+        if (!ask_addr(&base, "Enter offset base address for all instances")) return false;
+        if (!is_mapped(base)) {
+          warning("The base address is not mapped.");
+          return false;
+        }
+        break;
+      default: return false;
+    }
+    if (base == BADADDR) return false;
+    repr.set_vtype(FRB_OFFSET);
+    repr.ri.init(REF_OFF16 | REFINFO_NOBASE, base);
+    description.sprnt("16-bit offset from $%06llX", (unsigned long long)base);
+  }
+  if (tif.set_udm_repr(idx, repr) != TERR_OK) return false;
+  qstring name;
+  tif.get_type_name(&name);
+  msg("%s.%s: %s (all instances)\n", name.c_str(), udm.name.c_str(), description.c_str());
+  return true;
+}
+
 // switches a 3-byte _TBYTE member of a structure between the d24 number and offset representations
 static bool toggle_data24_member(tinfo_t& tif, int idx, const udm_t& udm) {
   if (data24_id <= 0 || data24_num_fid <= 0 || data24_off_fid <= 0) {
     return false;
   }
-  if (!udm.type.is_tbyte() || udm.type.get_size() != 3) {
+  if (!is_data24_member(udm)) {
     return false;
   }
   bool is_offset = udm.repr.get_vtype() == FRB_CUSTOM && udm.repr.cd.fid == data24_off_fid;
@@ -479,8 +583,14 @@ static bool toggle_data24_member(tinfo_t& tif, int idx, const udm_t& udm) {
   return true;
 }
 
-// O on a data24_t field in a type listing (Local Types): switches it between number and offset
-bool toggle_data24_type_member(const til_type_ref_t* ref) {
+static bool toggle_member(tinfo_t& tif, int idx, const udm_t& udm, set_offset_bank_mode_t mode) {
+  if (idx < 0) return false;
+  if (is_bank_word(udm)) return set_word_member(tif, idx, udm, mode);
+  return toggle_data24_member(tif, idx, udm);
+}
+
+// Use the member index so overlapping fields in unions remain distinct.
+bool toggle_type_member(const til_type_ref_t* ref, set_offset_bank_mode_t mode) {
   if (ref == nullptr || !ref->is_udt() || !ref->on_member()) {
     return false;
   }
@@ -489,9 +599,8 @@ bool toggle_data24_type_member(const til_type_ref_t* ref) {
     tif = ref->tif;
   }
   udm_t udm;
-  udm.offset = ref->udm.offset;
-  int idx = tif.find_udm(&udm, STRMEM_OFFSET);
-  if (idx < 0 || !toggle_data24_member(tif, idx, udm)) {
+  int idx = tif.get_udm(&udm, size_t(ref->memidx));
+  if (udm.offset != ref->udm.offset || !toggle_member(tif, idx, udm, mode)) {
     return false;
   }
   // instances in the listing show the new representation
@@ -499,9 +608,9 @@ bool toggle_data24_type_member(const til_type_ref_t* ref) {
   return true;
 }
 
-// O on a d24 item or on a data24_t field of a structure instance: switches between number and offset.
+// O on a d24 item or a word or data24_t member in the disassembly.
 // Returns false when there is no such item at ea.
-bool toggle_data24_offset(ea_t ea) {
+bool toggle_data_offset(ea_t ea, set_offset_bank_mode_t mode) {
   if (data24_id <= 0 || data24_num_fid <= 0 || data24_off_fid <= 0) {
     return false;
   }
@@ -533,12 +642,13 @@ bool toggle_data24_offset(ea_t ea) {
       return false;
     }
     udm_t udm;
-    udm.offset = uint64(ea - head) * 8;
+    size_t size = tif.get_size();
+    if (!size || size == BADSIZE) return false;
+    udm.offset = uint64((ea - head) % size) * 8;
     int idx = tif.find_udm(&udm, STRMEM_OFFSET);
-    if (idx < 0 || !toggle_data24_member(tif, idx, udm)) {
-      return false;
-    }
-    plan_range(head, head + get_item_size(head));
+    // A cancelled chooser must never fall through to changing the entire item.
+    if (toggle_member(tif, idx, udm, mode))
+      plan_range(head, head + get_item_size(head));
     return true;
   }
   return false;
@@ -789,10 +899,36 @@ static void show_data24_delta(tinfo_t& tif, size_t idx, const udm_t& member,
   if (comment != member.cmt) tif.set_udm_cmt(idx, comment.c_str(), member.is_regcmt());
 }
 
+// IDA tracks an embedded type through its containing member's tid. Walk
+// those links to the outermost data items, including arrays of structures.
+// Let IDA rebuild the xrefs so the source is the head of each instance.
+static void plan_offset_instances(tid_t root) {
+  std::set<tid_t> seen;
+  std::vector<tid_t> pending{root};
+  while (!pending.empty()) {
+    const tid_t tid = pending.back();
+    pending.pop_back();
+    if (tid == BADADDR || !seen.insert(tid).second) continue;
+    for (ea_t from = get_first_dref_to(tid); from != BADADDR; from = get_next_dref_to(tid, from)) {
+      if (is_mapped(from)) {
+        const ea_t head = get_item_head(from);
+        if (is_struct(get_flags(head))) plan_ea(head);
+      } else {
+        tinfo_t parent;
+        udm_t member;
+        if (parent.get_udm_by_tid(&member, from) < 0) continue;
+        tinfo_t type = member.type;
+        while (type.is_array()) type = type.get_array_element();
+        if (type.is_udt()) pending.push_back(parent.get_tid());
+      }
+    }
+  }
+}
+
 // 3-byte _TBYTE fields (created by the D carousel, or declared as _TBYTE) become data24_t, and fields without
 // a representation get the number one: "data24_t ptr;" becomes "data24_t ptr __custom(d24,number);" (O on a field in an instance
 // switches it to "__custom(d24,offset)").
-void m65816_t::apply_data24_repr(const char* udtname) {
+void m65816_t::refresh_struct_offsets(const char* udtname) {
   if (udtname == nullptr || data24_id <= 0 || data24_num_fid <= 0 || in_data24_repr) {
     return;
   }
@@ -805,14 +941,18 @@ void m65816_t::apply_data24_repr(const char* udtname) {
   tinfo_t data24;
   bool have_data24 = data24.get_named_type(nullptr, data24_typedef_name);
 
+  const tid_t type_id = tif.get_tid();
+  bool has_offsets = false;
   in_data24_repr = true;
   for (size_t i = 0; i < udt.size(); i++) {
     const udm_t& udm = udt[i];
+    if (bank16_id >= 0 && udm.repr.is_offset() && udm.repr.ri.type() == (REFINFO_CUSTOM | bank16_id))
+      has_offsets = true;
     tid_t tid = tif.get_udm_tid(i);
     refinfo_t saved;
     bool has_ref = tid != BADADDR && helper.supval(tid, &saved, sizeof(saved), data24_ref_tag) == sizeof(saved);
     adiff_t previous = has_ref ? saved.tdelta : 0;
-    if (!udm.type.is_tbyte() || udm.type.get_size() != 3) {
+    if (!is_data24_member(udm)) {
       if (has_ref) {
         show_data24_delta(tif, i, udm, previous, 0);
         helper.supdel(tid, data24_ref_tag);
@@ -839,19 +979,27 @@ void m65816_t::apply_data24_repr(const char* udtname) {
     // a plain _TBYTE (e.g. from the D carousel) becomes data24_t
     qstring tname;
     bool is_typedef = udm.type.is_typedef() && udm.type.get_type_name(&tname) && tname == data24_typedef_name;
-    if (have_data24 && !is_typedef) {
+    if (have_data24 && !udm.type.is_array() && !is_typedef) {
       tif.set_udm_type(i, data24, 0, &repr);
     }
     else if (repr.get_vtype() != udm.repr.get_vtype()) {
       tif.set_udm_repr(i, repr);
     }
+    const bool offset = repr.get_vtype() == FRB_CUSTOM && repr.cd.dtid == data24_id && repr.cd.fid == data24_off_fid;
+    if (offset) has_offsets = true;
     if (has_ref) {
-      bool offset = repr.get_vtype() == FRB_CUSTOM && repr.cd.dtid == data24_id && repr.cd.fid == data24_off_fid;
       show_data24_delta(tif, i, udm, previous, offset ? saved.tdelta : 0);
       if (!offset) helper.supdel(tid, data24_ref_tag);
     }
   }
   in_data24_repr = false;
+  if (type_id == BADADDR) return;
+  if (has_offsets) {
+    offset_struct_types.insert(type_id);
+  } else if (!offset_struct_types.erase(type_id)) {
+    return; // No current or previous custom offsets.
+  }
+  plan_offset_instances(type_id);
 }
 
 // A positive mask branches on set, a negative mask branches on clear.
@@ -873,6 +1021,16 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
   int retcode = 1;
 
   switch (msgid) {
+  case processor_t::ev_gen_asm_or_lst: {
+    const bool starting = va_argi(va, bool);
+    (void)va_arg(va, FILE*);
+    const bool assembly = va_argi(va, bool);
+    // A long generated label can fill IDA's entire label column. Keep a
+    // separator so Asar sees "custdata_C0831D: dl", never "...:dl".
+    if (assembly)
+      qstrncpy(data24_keyword, starting ? " dl" : "d24", sizeof(data24_keyword));
+    return 0;
+  }
   case processor_t::ev_init: {
     inf_set_be(false); // our vm uses little endian
     inf_set_gen_lzero(true); // we want to align every hex-value with zeroes
@@ -935,6 +1093,7 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     idle_timer = register_timer(500, known_regs_timer_cb, this);
     hook_event_listener(HT_UI, &reg_hint_listener, &LPH);
 
+    bank16_id = register_custom_refinfo(&bank16_ref);
     data24_id = register_custom_data_type(&data24_type);
     data24_num_fid = register_custom_data_format(&data24_format);
     data24_off_fid = register_custom_data_format(&offset24_format);
@@ -968,6 +1127,10 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     update_action_state("OpOffsetCs", action_state_t::AST_ENABLE_ALWAYS);
     update_action_state("OpenXrefsTree", action_state_t::AST_ENABLE_ALWAYS);
 
+    if (bank16_id >= 0) {
+      unregister_custom_refinfo(bank16_id);
+      bank16_id = -1;
+    }
     if (data24_id > 0) {
       unregister_custom_data_type(data24_id);
       data24_id = -1;
@@ -1037,6 +1200,21 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     auto* out = va_arg(va, insn_t*);
     return ana(out);
   } break;
+  case processor_t::ev_add_cref:
+  case processor_t::ev_del_cref:
+    known_regs_dirty = true;
+    break;
+  case processor_t::ev_add_dref:
+  case processor_t::ev_del_dref: {
+    // dbdp checks incoming data references at instruction heads for
+    // alternate entry paths. Type IDs and pointers to data cannot affect
+    // that proof. If the target later becomes code, emu() marks it dirty.
+    (void)va_arg(va, ea_t); // from
+    const ea_t to = va_arg(va, ea_t);
+    if (!known_regs_dirty && is_code(get_flags(to)))
+      known_regs_dirty = true;
+    break;
+  }
   case processor_t::ev_emu_insn: {
     const auto* insn = va_arg(va, const insn_t*);
     return emu(*insn);
@@ -1069,20 +1247,22 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
     return -1;
   } break;
   case processor_t::ev_ending_undo:
+    // The kernel just restored the database. Reload in-memory settings
+    // without modifying types or queuing new work in the undo transaction.
+    load_from_idb();
+    break;
   case processor_t::ev_oldfile: {
-    if (msgid == processor_t::ev_oldfile) {
-      char format[128];
-      get_file_type_name(format, sizeof(format));
-      if (strcmp(format, "SNES ROM (snes_ida)") == 0) {
-        register_snes_reset_handler();
-        snes_io::apply();
-      }
+    char format[128];
+    get_file_type_name(format, sizeof(format));
+    if (strcmp(format, "SNES ROM (snes_ida)") == 0) {
+      register_snes_reset_handler();
+      snes_io::apply();
     }
     load_from_idb();
     ensure_data24_typedef();
     for (uint32 i = 1, limit = get_ordinal_limit(); i < limit; ++i) {
       qstring name(get_numbered_type_name(nullptr, i));
-      if (!name.empty()) apply_data24_repr(name.c_str());
+      if (!name.empty()) refresh_struct_offsets(name.c_str());
     }
     setup_data_carousel();
   } break;
@@ -1114,33 +1294,33 @@ ssize_t idaapi m65816_t::on_event(ssize_t msgid, va_list va) {
 static const char* const shnames[] = { "snes816", "m65816", NULL };
 static const char* const lnames[] = { "WD 65816 (snes_ida)", "WD 65816 (snes_ida, legacy name)", NULL };
 
-static const asm_t ca65asm = {
-  AS_COLON | ASH_HEXF4, // Assembler features
+static const asm_t asarasm = {
+  AS_COLON | ASH_HEXF4 | AS_NOSPACE, // Asar requires compact expressions
   0,                    // User-defined flags
-  "CA65 ASSEMBLER",     // Name
+  "Asar",               // Name
   0,
   nullptr,                 // headers
-  ".ORG",               // origin directive
-  ".END",               // end directive
+  "org",                // origin directive
+  nullptr,              // no end directive
 
   ";",          // comment string
-  '\'',         // string delimiter
+  '"',          // string delimiter
   '\'',         // char delimiter
   "\\'",        // special symbols in char and string constants
 
   "db",      // ascii string directive
   "db",      // byte directive
   "dw",      // word directive
-  "dl",      // dword directive
+  "dd",      // four-byte directive
   nullptr,
   nullptr,
   nullptr,
   nullptr,
-  "dd"
+  data24_keyword // three-byte directive
 };
 
 static const asm_t* const asms[] = {
-  &ca65asm,
+  &asarasm,
   nullptr
 };
 

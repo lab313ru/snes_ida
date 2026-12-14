@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "snes-mcp"
+version = "0.1.0"
+description = "SNES reverse-engineering MCP server for IDA Pro: snes_ida loader/processor module, MesenCE debugger and tile graphics, alongside the official ida-mcp"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0",
+    "ida-nexus>=0.14",
+]
+
+[project.optional-dependencies]
+# snes_tiles with format="png" renders images; ascii needs nothing extra.
+images = ["pillow>=10"]
+
+[project.scripts]
+snes-mcp = "snes_mcp.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/snes_mcp"]

@@ -1,0 +1,23 @@
+--- a/InteropDLL/EmuApiWrapper.cpp
++++ b/InteropDLL/EmuApiWrapper.cpp
+@@ -186,6 +186,20 @@
+ 		_emu->GetVideoDecoder()->TakeScreenshot();
+ 	}
+ 
++	DllExport uint32_t __stdcall GetIdaScreenshot(uint8_t* output, uint32_t capacity)
++	{
++		std::stringstream stream;
++		_emu->GetVideoDecoder()->TakeScreenshot(stream);
++		const std::string png = stream.str();
++		if(png.size() > UINT32_MAX) {
++			return 0;
++		}
++		if(png.size() <= capacity) {
++			memcpy(output, png.data(), png.size());
++		}
++		return static_cast<uint32_t>(png.size());
++	}
++
+ 	DllExport void __stdcall ProcessAudioPlayerAction(AudioPlayerActionParams p)
+ 	{
+ 		_emu->ProcessAudioPlayerAction(p);

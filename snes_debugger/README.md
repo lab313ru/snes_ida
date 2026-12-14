@@ -11,8 +11,14 @@ snes_ida/
     mesen/IdaBridge.cs    adapter to the Mesen debugger and SNES viewers
     mesen/snes-watchpoints.patch  DMA attribution and VRAM read notifications
     mesen/snes-execution-map.patch  executed opcodes and live operand inspection
+    mesen/snes-execution-registers.patch  per-PC D, DBR and program bank observations
+    mesen/snes-status.patch  per-PC processor status and emulation mode
     mesen/snes-ui-ready.patch  publishes the emulator-ready signal for F9
     mesen/clock-tower-movie.patch  supports the RNG track in the converted Clock Tower S-ending movie
+    mesen/movie-folders.patch     remembers the last playback and recording folders
+    mesen/movie-rerecord.patch    supports loading checkpoints during recording
+    mesen/snes-screenshot.patch   captures emulator frames
+    mesen/standalone.patch        isolates --no-ida launches from debugger sessions
     mesen/Bridge.targets  includes the adapter when building the Mesen UI
     CMakeLists.txt        IDA module build for Windows and Linux x86-64
     build.py              builds both sides from the selected checkouts
@@ -20,19 +26,21 @@ snes_ida/
 MesenCE/                  separate upstream Git checkout, at any path
 ```
 
-Update MesenCE in its own checkout, keeping any local emulator work on its own branch. The build applies the integration patches in `mesen/` if needed. To update an uncommitted patched checkout, reverse each patch with `git apply -R /path/to/patch` in MesenCE before merging upstream, then rebuild. If the affected code changed upstream, review the patch against the new core. The bridge is compiled against its current UI and interop sources. Emulator code stays in the upstream tree, including the SNES core and the Avalonia viewers. The integration was developed against MesenCE commit `a8e5d0239631bb5e13103f517e582f5e5bf599e0` with local CDL changes present.
+Keep MesenCE in a separate checkout. The build applies the integration patches in `mesen/` as needed.
+Before updating MesenCE, preserve any local changes and review how the patches apply to the new revision.
+The integration was developed against MesenCE commit `a8e5d0239631bb5e13103f517e582f5e5bf599e0`.
 
 ## Build and install
 
 Use Python 3, CMake, the IDA 9.5 C++ SDK and the MesenCE build prerequisites for your platform. The SDK path should contain `include/ida.hpp` and the platform-specific `lib` directory. MesenCE currently uses the .NET 10 SDK or a later SDK that can build that target. Install this repository's processor module and SNES loader in IDA.
 
-Run from the `snes_ida` root. On Windows, with the SDK in `IDA_SDK` and Visual Studio 2026:
+Run from the `snes_ida` root. The Windows example assumes the MesenCE checkout is next to `snes_ida`. On Windows, with the SDK in `IDA_SDK` and Visual Studio 2026:
 
 ```powershell
-python snes_debugger/build.py --mesen G:/projects/clock_tower/tools/MesenCE --toolset v145
+python snes_debugger/build.py --mesen ../MesenCE --toolset v145
 ```
 
-With the upstream Visual Studio 2022 toolset, omit `--toolset v145`. The local CDL extension in the development checkout triggers MSVC warning C4456 under v145 with warnings treated as errors. For that checkout, setting `$env:_CL_='/wd4456'` for the build works around the shadowed local variable.
+With the upstream Visual Studio 2022 toolset, omit `--toolset v145`. If an optional CDL extension triggers MSVC warning C4456, rename the shadowing variable or use `$env:_CL_='/wd4456'` for that build.
 
 On Linux, provide a C++17 compiler and SDL2 development headers along with the upstream make prerequisites:
 
@@ -42,12 +50,63 @@ python3 snes_debugger/build.py --mesen /path/to/MesenCE --sdk /path/to/ida-sdk/s
 
 The build prints the plugin and emulator paths under `build/mesen-ida/<platform>/`. Copy `mesen_snes_user.dll` or `mesen_snes_user.so` into the IDA user `plugins` directory. Keep the filename, including `_user`, for IDA's local debugger discovery. Keep all files in the published `mesen` directory together.
 
+## Run without IDA
+
+Use `Mesen.exe --no-ida` (Linux `./Mesen --no-ida`) to open a separate window without
+the IDA listener or pause hooks. This launch bypasses single-instance forwarding so
+an existing debugger session keeps its ROM. Other Mesen options still work.
+
+```powershell
+.\Mesen.exe --no-ida ".\roms\Game.smc"
+```
+
+Omit the flag for normal IDA integration. The flag only affects this launch.
+
+## Movie folders
+
+Play and Record remember separate folders for MMO files. Recording suggests a numbered
+filename if the ROM's default movie already exists. Missing folders fall back to the Movies
+folder in Preferences. Canceling a dialog leaves both saved locations unchanged.
+
+## Correcting an MMO recording
+
+While recording, press **Shift+F1** to save slot 1 and **F1** to retry from it.
+The recorder keeps every controller poll before the save and replaces subsequent input
+with your next attempt. You can retry repeatedly and use other slots or named state files.
+Loading an earlier checkpoint invalidates later checkpoints on the discarded branch.
+Use the same slot or file path within the current recording. States saved before recording
+or replaced on disk are rejected. Stop recording normally to finalize the standard MMO.
+
+## Executed instructions
+
+Select the MesenCE debugger and open **View → Open subviews → SNES executed instructions**.
+Double-click a row to jump to the instruction. Use the standard chooser filter to search.
+The table combines observations from all runs saved in this database, with one row per
+mapped instruction address. It refreshes at debugger stops and on normal exit.
+
+The status bits are shown before execution in N V M X D I Z C order. E is emulation mode.
+The D bit is decimal mode. The **Direct** column is the 16-bit direct page register.
+An asterisk means the bit or register varied. A question mark means no sample is available.
+Earlier captures may have only the width-sensitive M or X bit. Run the updated bridge to
+fill missing flags. Only captured instruction starts appear, so inferred addresses stay out.
+
 ## Start a debug session
+
+The bridge records the bus PC, opcode, D and DBR at each main CPU opcode fetch. At stops and on
+normal exit, the debugger merges the observations into the IDB by mapped instruction address.
+Each register has its own conflict bit, including PBR when different mirrors execute the same code.
+The processor uses stable observations for plain absolute operands and plain direct-page operands
+with D=$0000. It leaves indexed displacements and immediate values alone. No replay is required
+after saving the database. Older execution maps lack register information and require another run.
 
 1. Open the published bridge-enabled Mesen and complete its first-run setup if prompted.
 2. Drop your SNES ROM onto the game window or open it from the File menu. Mesen holds the CPU at the cartridge reset vector and displays **[IDA] Waiting for IDA to attach...** through its standard on-screen messages. The message fades after the usual three seconds. The CPU continues waiting for IDA.
 3. Open the same cartridge in IDA using **SNES ROM (snes_ida)**. Select **MesenCE SNES debugger** under **Debugger → Select debugger**, then **Debugger → Attach to process** and select the cartridge. Use IDA to step or continue from the reset instruction.
 4. **Stop** powers off the loaded cartridge and leaves Mesen open. **Detach from process** disconnects IDA and keeps the cartridge loaded.
+
+After attaching, press **Esc** in Mesen to pause or resume the game. The IDA GUI follows
+both transitions. If Mesen reaches another breakpoint before IDA redraws, IDA shows the new
+stop directly. F9 and stepping in IDA still control the same session.
 
 Alternatively, open a ROM in IDA and press **F9** (**Debugger → Start process**). If Mesen is closed, IDA displays a cancellable wait. Open the bridge-enabled Mesen to continue. IDA supplies the cartridge path and stops at its reset instruction.
 

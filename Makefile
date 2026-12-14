@@ -26,11 +26,11 @@ PROC_SRC = ana.cpp dbdp.cpp emu.cpp ins.cpp mxfix.cpp out.cpp reg.cpp
 
 all: build/snesproc.so build/snesldr.so build/snestiles.so
 
-build/snesproc.so: $(PROC_SRC) 65816.hpp snes_opcode.hpp ins.hpp snes_reset.hpp snes_io.hpp
+build/snesproc.so: $(PROC_SRC) 65816.hpp snes_hint.hpp snes_opcode.hpp ins.hpp snes_reset.hpp snes_io.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(PROC_SRC) $(LDFLAGS) -o $@
 
-build/snesldr.so: snes_loader.cpp snes_cart.hpp 65816.hpp snes_opcode.hpp snes_reset.hpp snes_io.hpp
+build/snesldr.so: snes_loader.cpp snes_cart.hpp 65816.hpp snes_hint.hpp snes_opcode.hpp snes_reset.hpp snes_io.hpp
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) snes_loader.cpp $(LDFLAGS) -o $@
 
@@ -45,10 +45,9 @@ install: all
 	cp build/snesproc.so $(IDA_DIR)/procs/snesproc.so.new && mv -f $(IDA_DIR)/procs/snesproc.so.new $(IDA_DIR)/procs/snesproc.so
 	cp build/snesldr.so $(IDA_DIR)/loaders/snesldr.so.new && mv -f $(IDA_DIR)/loaders/snesldr.so.new $(IDA_DIR)/loaders/snesldr.so
 	cp build/snestiles.so $(IDA_DIR)/plugins/snestiles.so.new && mv -f $(IDA_DIR)/plugins/snestiles.so.new $(IDA_DIR)/plugins/snestiles.so
-	cp ida_plugins/mesen_cdl.py $(IDA_DIR)/plugins/mesen_cdl.py.new && mv -f $(IDA_DIR)/plugins/mesen_cdl.py.new $(IDA_DIR)/plugins/mesen_cdl.py
 	cp ida_plugins/snes_bank_menu.py $(IDA_DIR)/plugins/snes_bank_menu.py.new && mv -f $(IDA_DIR)/plugins/snes_bank_menu.py.new $(IDA_DIR)/plugins/snes_bank_menu.py
 
 clean:
-	rm -rf build
+	rm -f build/snesproc.so build/snesldr.so build/snestiles.so
 
 .PHONY: all install clean

@@ -96,7 +96,13 @@ void m65816_t::handle_operand(const op_t& x, bool read_access, const insn_t& ins
   } break;
   case o_imm: {
     set_immd(insn.ea);
-    add_op_possible_dref(op_full_addr(insn, x), x, insn, false);
+    const flags64_t flags = get_flags(insn.ea);
+    if (!is_off(flags, x.n) && op_adds_xrefs(flags, x.n)) {
+      // IDA resolves the selected enum member (including its serial).
+      insn.add_off_drefs(x, dr_O, x.dtype == dt_byte ? OOFW_8 : OOFW_16);
+    } else {
+      add_op_possible_dref(op_full_addr(insn, x), x, insn, false);
+    }
   } break;
   }
 }

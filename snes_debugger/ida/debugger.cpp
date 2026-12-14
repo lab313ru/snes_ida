@@ -148,6 +148,118 @@ class Backend final : public plugmod_t, public event_listener_t {
         if (value != previous && observations.altset(key, value)) widths_changed = true;
     }
 
+    static constexpr char execution_title[] = "SNES executed instructions";
+    static constexpr char execution_action[] = "mesen_snes:executed";
+    static constexpr char status_tag = 'S';
+    bool execution_dirty = false;
+    qtimer_t execution_timer = nullptr;
+
+    struct ExecutionChooser final : chooser_t {
+        static constexpr int widths[] = {CHCOL_HEX | 12, 12, 36, 12, 5, 9, 7, 7};
+        static constexpr const char *headers[] = {"IDA address", "Bus PC", "IDA instruction", "NVMXDIZC", "E", "Direct", "DBR", "PBR"};
+        std::vector<ea_t> rows;
+        netnode observations{width_node};
+        netnode processor{snes_processor_node};
+        ExecutionChooser() : chooser_t(CH_CAN_REFRESH, qnumber(widths), widths, headers, execution_title) {}
+        const void *get_obj_id(size_t *len) const override {
+            *len = sizeof(execution_title) - 1;
+            return execution_title;
+        }
+        bool idaapi init() override {
+            rows.clear();
+            observations = netnode(width_node);
+            if (observations == BADNODE) return true;
+            for (auto k = observations.altfirst(starts_tag); k != BADNODE; k = observations.altnext(k, starts_tag)) {
+                auto bits = observations.altval(k, starts_tag);
+                for (ea_t ea = node2ea(k); bits; ++ea, bits >>= 1)
+                    if (bits & 1) rows.push_back(ea);
+            }
+            // A width can be sampled at a stopped PC before the instruction executes.
+            // Only the executed-start bitmap establishes coverage.
+            std::sort(rows.begin(), rows.end());
+            return true;
+        }
+        cbret_t idaapi refresh(ssize_t n) override {
+            ea_t ea = get_ea(size_t(n));
+            init();
+            auto it = std::lower_bound(rows.begin(), rows.end(), ea);
+            return cbret_t(it == rows.end() ? NO_SELECTION : ssize_t(it - rows.begin()));
+        }
+        size_t idaapi get_count() const override { return rows.size(); }
+        ea_t idaapi get_ea(size_t n) const override { return n < rows.size() ? rows[n] : BADADDR; }
+        cbret_t idaapi enter(size_t n) override {
+            if (n < rows.size()) jumpto(rows[n]);
+            return cbret_t();
+        }
+        void idaapi get_row(qstrvec_t *cols, int *, chooser_item_attrs_t *, size_t n) const override {
+            if (n >= rows.size()) return;
+            ea_t ea = rows[n];
+            auto &c = *cols;
+            c[0].sprnt("%06llX", static_cast<unsigned long long>(ea));
+            for (int i : {1, 4, 5, 6, 7}) c[i] = "?";
+            c[3] = "????????";
+            const auto opcode = get_db_byte(ea);
+            uint64_t regs = processor == BADNODE ? 0 : processor.altval_ea(ea, MESEN_REG_TAG);
+            uint64_t status = observations.altval_ea(ea, status_tag);
+            auto width = observations.altval_ea(ea);
+            if ((regs && uint8_t(regs >> 24) != opcode) || (status && uint8_t(status >> 24) != opcode)
+                || (!regs && !status && width && (width >> 10) != opcode)) {
+                c[2] = "Opcode changed";
+                return;
+            }
+            if (is_code(get_flags(ea))) generate_disasm_line(&c[2], ea, GENDSM_REMOVE_TAGS);
+            else c[2].sprnt("%02X (not an IDA instruction head)", unsigned(opcode));
+            if ((regs >> 59) == (MESEN_REG_MARKER >> 59)) {
+                if (regs & MESEN_PB_MIXED) c[1] = c[7] = "*";
+                else {
+                    c[1].sprnt("%06X", unsigned(regs & 0xFFFFFF));
+                    c[7].sprnt("%02X", unsigned((regs >> 16) & 255));
+                }
+                if (regs & MESEN_D_MIXED) c[5] = "*";
+                else c[5].sprnt("%04X", unsigned((regs >> 32) & 65535));
+                if (regs & MESEN_DB_MIXED) c[6] = "*";
+                else c[6].sprnt("%02X", unsigned((regs >> 48) & 255));
+            }
+            if (status) {
+                for (int bit = 0; bit <= 8; ++bit) {
+                    char value = (status >> (41 + bit)) & 1 ? '*' : '0' + ((status >> (32 + bit)) & 1);
+                    if (bit == 8) c[4][0] = value;
+                    else c[3][7 - bit] = value;
+                }
+            }
+            if (width && (width >> 10) == opcode) {
+                int pos = (width & (0x20 << 2)) ? 2 : 3;
+                if ((width & 3) == 3) c[3][pos] = '*';
+                else if (c[3][pos] == '?') c[3][pos] = (width & 1) ? '1' : '0';
+            }
+        }
+        static int idaapi poll(void *data) {
+            auto &backend = *static_cast<Backend *>(data);
+            auto *view = static_cast<ExecutionChooser *>(::get_chooser_obj(execution_title));
+            if (!view) {
+                backend.execution_timer = nullptr;
+                return -1;
+            }
+            if (backend.execution_dirty) {
+                backend.execution_dirty = false;
+                view->init();
+                refresh_chooser(execution_title);
+            }
+            return 500;
+        }
+    };
+    struct ExecutionAction final : action_handler_t {
+        Backend &backend;
+        explicit ExecutionAction(Backend &b) : backend(b) {}
+        int idaapi activate(action_activation_ctx_t *) override {
+            (new ExecutionChooser())->choose();
+            if (!backend.execution_timer)
+                backend.execution_timer = register_timer(500, ExecutionChooser::poll, &backend);
+            return 0;
+        }
+        action_state_t idaapi update(action_update_ctx_t *) override { return AST_ENABLE_FOR_IDB; }
+    } execution_handler{*this};
+
     struct WidthChooser final : chooser_t {
         static constexpr int widths[] = {CHCOL_HEX | 12, 18, 20, 20, 14, 12, 28};
         static constexpr const char *headers[] = {"IDA address", "Instruction", "IDA database width", "Emulated width", "Emulated flag", "Emulated PC", "Conflict"};
@@ -340,12 +452,42 @@ class Backend final : public plugmod_t, public event_listener_t {
         }
     } analysis_listener{*this};
     void refresh_widths() {
-        if (widths_changed) width_view_dirty = true;
+        if (widths_changed) execution_dirty = width_view_dirty = true;
         widths_changed = false;
     }
     void apply_executed_record(uint64_t record) {
         ea_t ea = use_mapping(record & 0xffffff);
         if (!is_mapped(ea)) return;
+        if ((record >> 56) == 0xE0) {
+            if (get_db_byte(ea) != uint8_t(record >> 24)) return;
+            netnode observations(width_node, 0, true);
+            uint64_t old = observations.altval_ea(ea, status_tag);
+            if (old && uint8_t(old >> 24) == uint8_t(record >> 24)) {
+                const uint64_t mixed = ((record >> 41) | ((record ^ old) >> 32)) & 0x1FF;
+                record = old | (mixed << 41);
+            }
+            if (old != record && observations.altset_ea(ea, record, status_tag)) execution_dirty = true;
+            record_start(ea);
+            return;
+        }
+        if ((record >> 58) == (MESEN_REG_MARKER >> 58)) {
+            if (get_db_byte(ea) != uint8_t(record >> 24)) return;
+            netnode state(snes_processor_node, 0, true);
+            uint64_t old = state.altval_ea(ea, MESEN_REG_TAG);
+            if (old && uint8_t(old >> 24) == uint8_t(record >> 24)) {
+                // Merge mirrors, batches, sessions and re-sent exit records.
+                uint64_t diff = old ^ record;
+                record = old | (record & (MESEN_D_MIXED | MESEN_DB_MIXED));
+                if (uint16_t(diff >> 32)) record |= MESEN_D_MIXED;
+                if (uint8_t(diff >> 48)) record |= MESEN_DB_MIXED;
+                if (uint8_t(diff >> 16)) record |= MESEN_PB_MIXED;
+            }
+            if (record != old && state.altset_ea(ea, record, MESEN_REG_TAG)) {
+                execution_dirty = true;
+                plan_ea(ea);
+            }
+            return;
+        }
         record_start(ea);
         if (is_unknown(get_flags(ea))) {
             // Decode newly discovered immediates before comparing their database length.
@@ -433,6 +575,30 @@ class Backend final : public plugmod_t, public event_listener_t {
     }
 
     bool session_active = false;
+    qtimer_t resume_timer = nullptr;
+    bool external_resume = false;
+    bool legacy_resume = false;
+
+    // IDA stops calling ev_get_debug_event while suspended. Follow Mesen's
+    // resume through IDA's normal state transition, without running the CPU twice.
+    static int idaapi check_external_resume(void *data) {
+        auto &b = *static_cast<Backend *>(data);
+        if (!b.session_active || b.waiting || b.pending != NO_EVENT || b.external_resume
+            || dbg != &b.descriptor || get_process_state() != DSTATE_SUSP || !b.link.is_open())
+            return 100;
+        try {
+            if (b.legacy_resume) {
+                if (b.link.request("STATUS") != "RUN") return 100;
+            } else if (b.link.request("RESUMED") != "YES") return 100;
+        } catch (const std::exception &ex) {
+            if (std::string(ex.what()) == "ERR Unknown command") b.legacy_resume = true;
+            return 500;
+        }
+        b.external_resume = true;
+        if (!continue_process()) b.external_resume = false;
+        return 100;
+    }
+
     qtimer_t end_review_timer = nullptr;
     static int idaapi after_session(void *data) {
         auto &backend = *static_cast<Backend *>(data);
@@ -461,6 +627,7 @@ class Backend final : public plugmod_t, public event_listener_t {
         formatted_stack = nullptr;
         layout.clear();
         mode = RESMOD_NONE;
+        external_resume = legacy_resume = false;
         stepping = waiting = false;
         ready_stop.clear();
         pending = NO_EVENT;
@@ -715,7 +882,7 @@ public:
         DBG_FLAG_NEEDPORT | DBG_FLAG_ANYSIZE_HWBPT | DBG_FLAG_SAFE | DBG_FLAG_NOHOST | DBG_FLAG_NOPARAMETERS | DBG_FLAG_NOSTARTDIR |
         DBG_FLAG_CAN_CONT_BPT | DBG_FLAG_FAST_STEP | DBG_HAS_GET_PROCESSES | DBG_HAS_ATTACH_PROCESS |
         DBG_HAS_DETACH_PROCESS | DBG_HAS_REQUEST_PAUSE | DBG_HAS_SET_RESUME_MODE | DBG_HAS_CHECK_BPT | DBG_HAS_MAP_ADDRESS | DBG_HAS_UPDATE_CALL_STACK |
-        DBG_HAS_THREAD_SUSPEND | DBG_HAS_THREAD_CONTINUE,
+        DBG_HAS_THREAD_SUSPEND | DBG_HAS_THREAD_CONTINUE | DBG_HAS_REXEC,
         classes, 1, registers, qnumber(registers), 4096, nullptr, 0, 0,
         DBG_RESMOD_STEP_INTO | DBG_RESMOD_STEP_OVER | DBG_RESMOD_STEP_OUT
     };
@@ -723,16 +890,25 @@ public:
         if (is_idaq()) {
             const action_desc_t action = ACTION_DESC_LITERAL_PLUGMOD(width_action, width_title, &width_handler, this, nullptr,
                 "Compare immediate widths in the database and during emulation", -1);
+            const action_desc_t execution = ACTION_DESC_LITERAL_PLUGMOD(execution_action, execution_title,
+                &execution_handler, this, nullptr, "Recorded Mesen flags and registers (* varied, ? unavailable)", -1);
+            register_action(execution);
+            attach_action_to_menu("View/Open subviews/", execution_action, SETMENU_APP);
             register_action(action);
             attach_action_to_menu("View/Open subviews/", width_action, SETMENU_APP);
             hook_event_listener(HT_IDB, &analysis_listener);
+            resume_timer = register_timer(100, check_external_resume, this);
             schedule_width_review(true);
         }
     }
     ~Backend() override {
+        if (resume_timer) unregister_timer(resume_timer);
         if (end_review_timer) unregister_timer(end_review_timer);
         if (review_request != -1) cancel_exec_request(review_request);
         if (is_idaq()) {
+            if (execution_timer) unregister_timer(execution_timer);
+            close_chooser(execution_title);
+            unregister_action(execution_action);
             close_chooser(width_title);
             unregister_action(width_action);
         }
@@ -747,6 +923,23 @@ public:
         qstring *error = nullptr;
         try {
             switch (code) {
+            case D::ev_rexec: {
+                const std::string command = va_arg(va, const char *);
+                if (!link.is_open() || (command != "MOVIESTATUS" && command != "MOVIESTOP"
+                    && command != "POLLCLEAR" && command != "POLLSTATUS" && command != "WRITEVALUE"
+                    && command.compare(0, 11, "SCREENSHOT ") != 0
+                    && command.compare(0, 6, "POLLS ") != 0
+                    && command.compare(0, 6, "MOVIE ") != 0 && command.compare(0, 6, "INPUT ") != 0)) return -1;
+                const auto reply = link.request(command);
+                // Zero is also the SDK's unhandled-event result.
+                if (reply == "playing") return 2;
+                if (reply == "queued") return 3;
+                if (reply == "expired") return 4;
+                if (reply.compare(0, 6, "value ") == 0)
+                    return 0x100 + hex_value(reply.data() + 6, reply.data() + reply.size());
+                if (reply.empty()) return 1;
+                return -1;
+            }
             case D::ev_init_debugger:
                 (void)va_arg(va, const char*);
                 port = va_arg(va, int);
@@ -883,6 +1076,13 @@ public:
                 if (e->eid() == PROCESS_EXITED || e->eid() == PROCESS_DETACHED) return DRC_OK;
                 const char *commands[] = {"RUN", "IN", "OVER", "OUT"};
                 if (mode < RESMOD_NONE || mode > RESMOD_OUT) return DRC_FAILED;
+                if (external_resume) {
+                    external_resume = false;
+                    waiting = true;
+                    stepping = false;
+                    mode = RESMOD_NONE;
+                    return DRC_OK;
+                }
                 link.request(commands[mode]);
                 stepping = mode != RESMOD_NONE;
                 if (stepping) {

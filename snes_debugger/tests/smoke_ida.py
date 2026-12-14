@@ -196,6 +196,22 @@ def verify():
     assert ida_dbg.get_reg_val("DMA0_LEN") == 0
     # Both widths reach the same next instruction because the third byte is NOP.
     import ida_ua
+    import idautils
+    # Execute the same code with two different D values. DB stays stable.
+    dp = entry + 0x440
+    assert ida_dbg.add_bpt(dp + 5)
+    assert ida_dbg.set_reg_val("DB", 0x80)
+    for d in (0, 0x100):
+        assert ida_dbg.set_reg_val("D", d)
+        assert ida_dbg.set_reg_val("PC", 0x8440)
+        assert ida_dbg.continue_process()
+        assert stopped() == 0x8445
+        ida_auto.auto_wait()
+        obs = helper.altval_ea(dp, ord("V"))
+        assert obs >> 56 == (0xD1 if d else 0xD0), hex(obs)
+        assert list(idautils.DataRefsFrom(dp)) == ([] if d else [0x7E0060])
+        assert list(idautils.DataRefsFrom(dp + 2)) == [0x7E0150]
+    assert ida_dbg.del_bpt(dp + 5)
     for offset in (0x400, 0x403):
         ea = entry + offset
         helper.charset_ea(ea, 0, 'P')
@@ -205,12 +221,23 @@ def verify():
         assert ida_bytes.get_item_size(ea) == 3
     assert ida_dbg.add_bpt(entry + 0x406)
     assert ida_dbg.set_reg_val("E", 0)
+    widths = ida_netnode.netnode("$ mesen_snes.operand_widths")
+    def check_width(offset, flag, mask):
+        addr = entry + offset
+        expected = (((ida_bytes.get_db_byte(addr) << 8) | flag) << 2) | mask
+        assert widths.altval_ea(addr) == expected, (hex(addr), hex(widths.altval_ea(addr)), hex(expected))
+
     for phase, status in (("BEGIN", 0), ("NARROW", 0x30), ("REPEAT", 0x30)):
         ida_kernwin.msg(f"WIDTH-CHECK {phase}\n")
         assert ida_dbg.set_reg_val("P", status)
         assert ida_dbg.set_reg_val("PC", 0x8400)
         assert ida_dbg.continue_process()
         assert stopped() == 0x8406
+        sample = widths.altval_ea(entry + 0x400, ord("S"))
+        assert sample >> 56 == 0xE0 and ((sample >> 32) & 0x1FF) == 0, hex(sample)
+        assert ((sample >> 41) & 0x1FF) == status, hex(sample)
+        check_width(0x400, 0x20, 3 if status else 2)
+        check_width(0x403, 0x10, 3 if status else 2)
     assert ida_dbg.del_bpt(entry + 0x406)
     ea = entry + 0x408
     helper.charset_ea(ea, 0x20, 'P')
@@ -222,6 +249,7 @@ def verify():
     assert ida_dbg.set_reg_val("PC", 0x8407)
     assert ida_dbg.step_into()
     assert stopped() == 0x8408
+    check_width(0x408, 0x20, 2)
     ea = entry + 0x420
     assert ida_bytes.is_unknown(ida_bytes.get_flags(ea))
     helper.charset_ea(ea, 0x10, 'P')
@@ -231,6 +259,7 @@ def verify():
     assert ida_dbg.set_reg_val("PC", 0x8420)
     assert ida_dbg.continue_process()
     assert stopped() == 0x8423
+    check_width(0x420, 0x10, 2)
     assert ida_bytes.is_code(ida_bytes.get_flags(ea)) and ida_bytes.get_item_size(ea) == 2
     assert ida_dbg.del_bpt(entry + 0x423)
     ida_kernwin.msg("WIDTH-CHECK END\n")
@@ -277,6 +306,9 @@ def verify():
     assert ida_dbg.get_debug_event().eid() == ida_idd.PROCESS_EXITED
     if pid_file:
         ida_auto.auto_wait()
+        check_width(0x1800, 0x20, 1)
+        assert helper.altval_ea(entry + 0x1800, ord("V"))
+        assert widths.altval_ea(entry + 0x1800, ord("S")) >> 56 == 0xE0
         for offset in (0x1000, 0x1400, 0x1800, 0x1803):
             assert ida_bytes.is_code(ida_bytes.get_flags(entry + offset)), hex(entry + offset)
     elif os.environ.get("MESEN_TEST_START"):

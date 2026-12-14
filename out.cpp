@@ -6,7 +6,7 @@ class out_m65816_t : public outctx_t {
 public:
   void out_byte_word(const op_t& x, bool is_byte);
   void out_byte_or_off(const op_t& x, bool ref_anyway);
-  void out_byteword_or_off(const op_t& x, bool ref_anyway);
+  void out_immediate(const op_t& x);
   void out_word_or_off(const op_t& x, bool ref_anyway);
   bool out_offset_expr(const op_t& x, ea_t value);
   bool out_target_name(const op_t& x, ea_t target, ea_t value);
@@ -68,16 +68,10 @@ void out_m65816_t::out_byte_or_off(const op_t& x, bool ref_anyway) {
   }
 }
 
-void out_m65816_t::out_byteword_or_off(const op_t& x, bool ref_anyway) {
-  bool is_byte = (insn.size == 2);
-
-  ea_t ea = use_mapping(op_full_addr(insn, x));
-  if ((ref_anyway && out_offset_expr(x, ea)) || (op_adds_xrefs(F, x.n) && out_offset_expr(x, ea))) {
-    return;
-  }
-  else {
-    out_byte_word(x, is_byte);
-  }
+void out_m65816_t::out_immediate(const op_t& x) {
+  // An enum has an xref too, but its value is not a bus address.
+  if (is_off(F, x.n) && out_offset_expr(x, use_mapping(op_full_addr(insn, x)))) return;
+  out_byte_word(x, x.dtype == dt_byte);
 }
 
 void out_m65816_t::out_word_or_off(const op_t& x, bool ref_anyway) {
@@ -131,7 +125,7 @@ bool out_m65816_t::out_operand(const op_t& x) {
       out_byte_word(x, true);
     }
     else {
-      out_byteword_or_off(x, false);
+      out_immediate(x);
     }
   } break;
   case M::Sr: { // $00,S - by stack (opcodes: $E3/SBC, $C3/CMP, $A3/LDA, $83/STA, $63/ADC, $43/EOR, $23/AND, $03/ORA)
@@ -520,6 +514,8 @@ static void describe_access(const insn_t& insn, qstrvec_t* hint) {
 static const char* known_reg_src_name(known_reg_src_t src) {
   switch (src) {
   case KRS_STATIC: return "derived from the code";
+  case KRS_INFERRED: return "inferred from Mesen control flow";
+  case KRS_MESEN: return "observed during Mesen execution";
   case KRS_CDL: return "Mesen CDL";
   case KRS_MANUAL: return "set manually";
   case KRS_CDL_SAME_TARGET: return "Mesen CDL: varied, same address for all values";
@@ -704,6 +700,44 @@ void out_m65816_t::out_insn(void) {
 void m65816_t::out_banked_val(outctx_t& ctx, bool analyze_only) {
   flags64_t F = ctx.F;
 
+  const ea_t head = ctx.insn_ea;
+  const asize_t size = get_item_size(head);
+  if (size > get_data_elsize(head, F)) {
+    // IDA's default expression subtracts the bank label and creates an
+    // extra xref to it. A banked dw already encodes the low 16 bits.
+    refinfo_t ri;
+    if (!is_word(F) || !get_refinfo(&ri, head, 0) || ri.type() != REF_OFF16
+        || (ri.base & 0xFFFF) != 0 || ri.target != BADADDR || ri.tdelta != 0) {
+      ctx.out_data(analyze_only);
+      return;
+    }
+    array_parameters_t ap;
+    get_array_parameters(&ap, head);
+    const asize_t columns = ap.lineitems > 0 ? ap.lineitems : 4;
+    for (asize_t index = 0; index < size / 2; ++index) {
+      const uint16 word = get_word(head + index * 2);
+      const ea_t target = use_mapping(ri.base | word);
+      if (analyze_only) {
+        if (is_mapped(target)) add_dref(head, target, dr_O);
+        continue;
+      }
+      if (index % columns == 0) {
+        ctx.out_keyword(ASH.a_word);
+      } else {
+        ctx.out_symbol(',');
+      }
+      ctx.out_char(' ');
+      qstring name;
+      if (is_mapped(target) && get_name_expr(&name, head, 0, target, target, 0) > 0)
+        ctx.out_line(name.c_str(), COLOR_DREF);
+      else
+        ctx.out_long(word, 16);
+      if ((index + 1) % columns == 0 || index + 1 == size / 2)
+        ctx.flush_outbuf();
+    }
+    return;
+  }
+
   if (!is_unknown(F)) {
     uint16_t i = 0;
     uint32_t value = 0;
@@ -723,6 +757,15 @@ void m65816_t::out_banked_val(outctx_t& ctx, bool analyze_only) {
 
     ea_t ea_bank = ea_get_bank(ctx.insn_ea);
 
+    // Let IDA render the complete offset expression for an intra-bank base.
+    // The bank-only shorthand below would discard the base's low bits.
+    refinfo_t ri;
+    if (ea_bank != BADADDR && ((ea_bank & 0xFFFF) != 0
+        || (is_word(F) && get_refinfo(&ri, ctx.insn_ea, 0) && ri.target != BADADDR))) {
+      ctx.out_data(analyze_only);
+      return;
+    }
+
     if (ea_bank != BADADDR) {
       value |= (uint32_t)ea_bank;
     }
@@ -737,7 +780,9 @@ void m65816_t::out_banked_val(outctx_t& ctx, bool analyze_only) {
     qstring name;
 
     ea_t target = op_ref_target(ctx.insn_ea, 0, value);
-    ssize_t ln = get_name_expr(&name, ctx.insn_ea, 0, target, target);
+    // A banked word pointing to a struct head names the whole object.
+    const int name_flags = is_word(F) ? 0 : GETN_APPZERO;
+    ssize_t ln = get_name_expr(&name, ctx.insn_ea, 0, target, target, name_flags);
     adiff_t delta = adiff_t(value - target);
     if (ln > 0 && delta != 0) {
       name.cat_sprnt("%c$%X", delta < 0 ? '-' : '+', (uint32)(delta < 0 ? -delta : delta));
@@ -787,7 +832,7 @@ void m65816_t::m65816_data(outctx_t& ctx, bool analyze_only) {
       if (analyze_only) {
         if (target != BADADDR) add_dref(ctx.insn_ea, target, dr_O);
       } else {
-        ctx.out_keyword("d24");
+        ctx.out_keyword(ASH.a_tbyte);
         ctx.out_char(' ');
         ctx.out_line(name.c_str());
         ctx.flush_outbuf();
@@ -796,7 +841,8 @@ void m65816_t::m65816_data(outctx_t& ctx, bool analyze_only) {
     return;
   }
   if (!is_tbyte(F)) {
-    if (op_adds_xrefs(F, 0)) {
+    // Enum members also create xrefs, but their values are not addresses.
+    if (is_off0(F)) {
       out_banked_val(ctx, analyze_only);
     }
     else {

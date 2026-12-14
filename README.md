@@ -1,16 +1,13 @@
 # snes_ida
-SNES Carts Loader + IDA Pro new 65816 proc module
+The SNES ROM loader and 65C816 processor module let you analyze cartridges in IDA Pro and export assembly for Asar.
 
 The [MesenCE SNES debugger for IDA 9.5](snes_debugger/README.md) adds live CPU debugging on Windows and Linux x86-64. Open the SNES hardware viewers directly in Mesen.
 
-# Description
-
-These proc/ldr should make your reverse-engineering process of SNES games much easier. For now it's still in early beta state, but works somehow.
-Please feel free to create issues regarding any problems.
+The [snes-mcp server](snes_mcp/README.md) exposes all of this (loader, processor module, debugger, tiles viewer) as MCP tools for AI agents, alongside the official [ida-mcp](https://github.com/HexRaysSA/ida-mcp): cartridge info and bank mirrors, DB/D/PB and M/X register analysis, d24 values, immediate search, headless tile rendering and the live MesenCE debugger.
 
 # Installation
 
-IDA 9.4 required (the modules are built with the IDA 9.4 SDK).
+The current Windows build uses IDA Pro 9.5 and its SDK. Use the matching SDK for your installation.
 
 Put the loader into IDA's `loaders` folder and the processor module into `procs` (or into `~/.idapro/loaders` and `~/.idapro/procs`).
 IDA's stock `m65816`/`snes` modules no longer need to be renamed: the processor module is registered as `snes816`,
@@ -18,12 +15,17 @@ and in the load dialog the loader is listed as `SNES ROM (snes_ida)`.
 
 Databases created with older builds (processor name `m65816`) still open with this module.
 
-The tile viewer (`snestiles`, see below) is a plugin: put it into `plugins`.
+Copy the `snestiles` tile viewer and `ida_plugins/snes_bank_menu.py` into `plugins`.
 
-Linux: `make IDA_SDK=/path/to/ida-sdk/src && make install` (installs into `~/.idapro`, together with the tile viewer and the Mesen CDL plugin from `ida_plugins`).
-The tile viewer is built with IDA's Qt: headers from the SDK (`$IDA_SDK/build/qt-install`), libraries from
-`$(IDA_SDK)\lib\x64_win_qt` on Windows and from the IDA installation on Linux (`make IDA_HOME=/path/to/ida-pro-9.4`,
-default `~/ida-pro-9.4`).
+On Linux, build and install into `~/.idapro` from the repository root.
+
+```sh
+make install IDA_SDK=/path/to/ida-sdk/src IDA_HOME=/path/to/ida-pro
+```
+
+This installs the processor, loader, tile viewer and the `snes_bank_menu.py` plugin.
+The tile viewer uses the SDK's Qt headers in `$IDA_SDK/build/qt-install` and the Qt libraries from
+`$(IDA_SDK)\lib\x64_win_qt` on Windows or the IDA installation on Linux.
 
 # References to data (DB / D)
 
@@ -41,7 +43,7 @@ mirrored area runs from several banks (HiROM `$C0:D257` also runs as `$80:D257`,
 the same target; otherwise it stays a number.
 Hovering an instruction shows a hint: what the instruction does, the memory it accesses (bytes read / written, as
 set by M / X, pointer size for indirect modes, stack traffic), register sizes (a8/a16, i8/i16), the DB / D value and where it
-comes from (derived from the code, Mesen CDL, set manually), the value loaded by `PLB` / `PLD` / `TCD`, and the hotkey
+comes from (derived from the code, Mesen observations, imported CDL, set manually), the value loaded by `PLB` / `PLD` / `TCD`, and the hotkey
 to change it. The same information can be shown as short listing comments (`DB=$7E [Shift+X]`, `D=? [Shift+X]`,
 `a16 [Shift+X]`...): Options -> Processor options -> "Show register info as comments".
 
@@ -56,12 +58,21 @@ Where DB / D come from (strongest first):
    it is decoded again with the new operand sizes), both fields empty make the instruction inherit them from the code
    flow again. This fixes code entered with other flags than the flow before it suggests, e.g. a `JSL` target right
    after a `SEP #$20` that is never executed.
-2. The Mesen CDL plugin (`ida_plugins/mesen_cdl.py`) - values the instruction always had while the game ran.
+2. Mesen execution observations and previously imported CDL values for that instruction.
 3. Static analysis - after the auto-analysis the module follows every function and derives DB / D where the code sets
    them unambiguously: `PHK/PLB`, `LDA #imm/PHA/PLB`, `PEA/PLB/PLB`, `LDA #imm/TCD`, `PEA/PLD`, `PHB...PLB`,
    `PHD...PLD`, `TDC`, `MVN/MVP`, calls to functions that preserve or set DB / D, and DB=$00, D=$0000 in the reset handler.
    PB doesn't change inside a function; interrupt / reset handlers run in bank $00.
-   A value is derived only when it is the same on every known path; the value a function is entered with is unknown.
+   For plain direct-page operands, the module can also use an unchanged entry D when all known
+   callers are direct JSR/JSL instructions with D=$0000. Alternative entries and conflicting paths
+   disable this inference. It does not create offsets on immediates or indexed displacements.
+
+The debugger stores D, DBR and the bus PC for each executed instruction in the IDB.
+The processor can infer D, DBR and PBR on unexecuted paths within the same function chunk.
+Every incoming edge must agree for each register. Calls, indirect jumps, external entries and
+unresolved cycles interrupt propagation. Instructions that change a register end its inference.
+Manual settings take precedence. Inferred values are separate from execution records and are
+recomputed during analysis. See [SNES executed instructions](snes_debugger/README.md#executed-instructions).
 
 # Graphics (Shift+D)
 
@@ -77,6 +88,20 @@ the cursor to the end of its segment (at most 64 KB) shown as 8x8 tiles. The pan
 
 The settings are stored in the database. The plugin needs Qt, so it isn't loaded by idat / idalib.
 
+# Word offsets in structures
+
+In Local Types, select a 16-bit integer member in the structure layout and press `O`
+(**Change bank to current**). IDA shows `__offset(SNES_BANK16|NOBASE|AUTO)` on the field.
+Each instance resolves the stored word in its own SNES bank. For example, `$9567` points
+to `$C09567` in bank C0 and `$C19567` in bank C1. Mapped targets get data references.
+Press `O` again to show plain numbers for that member across all instances.
+
+Right-click the word and open **Field type → Offset** to see all five SNES commands.
+WRAM (`Shift+O`), ZERO (`Ctrl+Shift+O`), selected segment (`Ctrl+O`) and custom base
+(`Ctrl+Alt+O`) use a fixed base for every instance. For example, a custom base of
+`$C20010` and a word of `$0400` produce a reference to `$C20410`.
+The same submenu offers **Toggle 24-bit offset** on a `data24_t` field.
+
 # 24-bit values in data
 
 `D` cycles through byte -> word -> 24-bit value (the module sets the data carousel to byte, word and tbyte when it is
@@ -86,16 +111,21 @@ still at IDA's default, and turns every 3-byte tbyte created as data into `d24`)
 On unexplored bytes `Q` creates a 24-bit number and `O` a 24-bit offset right away (instead of IDA's 4-byte `dl`
 offset); elsewhere both keys work as usual.
 
-A 24-bit value is a number by default (`d24 $7E0210`). `O` makes it an offset: the value is shown as the name of its
+IDA shows a 24-bit value as a number by default (`d24 $7E0210`). `O` makes it an offset: the value is shown as the name of its
 target and gets a data reference (`d24 unk_7E0210`); `O` again makes it a number. Mirrors are resolved
-(`$808000` -> `$008000`, `$000210` -> `$7E0210`); values pointing to unmapped memory stay numbers.
+(`$808000` -> `$008000`, `$000210` -> `$7E0210`); values pointing to unmapped memory stay numbers. Assembly export uses Asar’s `dl` directive for both forms.
+
+In d24 offset fields and tables, `$000000` and `$FFFFFF` stay numeric and create no address references.
 
 In structures (Local Types) declare such a field with the `data24_t` type (added to Local Types by the module):
 
     struct s1 { data24_t ptr; };
 
+Arrays such as `data24_t hotspots[3];` display each three-byte value separately.
+Toggle the field with **O** to switch all its elements between numbers and offsets.
+
 The field is a number (`s1 <$7E0210>`); `O` on it in an instance makes it an offset in the structure, i.e. in all
-its instances (`s1 <unk_7E0210>`, with references). In Local Types it reads `data24_t ptr __custom(d24,offset);` (`d24` is the listing directive, `number` / `offset` the representation),
+its instances (`s1 <unk_7E0210>`, with references). In Local Types it reads `data24_t ptr __custom(d24,offset);` (`d24` is the IDA custom type, `number` / `offset` the representation),
 which can also be written directly. (`data24_t` is `typedef _TBYTE`: `_TBYTE` is 3 bytes for this processor, and IDA
 has no other 3-byte scalar type a field could be based on.)
 
@@ -136,13 +166,8 @@ as a manual one (`Shift+X` changes it back) and the Output window tells what was
 | Hotkey | Description |
 | - | - |
 | O | Change bank to current; on a `d24` value: offset <-> number; on unexplored bytes: a `d24` offset |
-| Ctrl+O | Change bank to selected |
+| Ctrl+O | Choose a bank and preview the target address |
 | Shift+O | Change bank to WRAM |
 | Ctrl+Shift+O | Change bank to ZERO |
 | Ctrl+Alt+O | Change bank to custom |
 | Q | On unexplored bytes: a `d24` number |
-
-# TODO
-
-Name Registers.
-Demo of work with proc/ldr.

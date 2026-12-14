@@ -1,0 +1,95 @@
+--- a/Core/SNES/Debugger/SnesDebugger.cpp
++++ b/Core/SNES/Debugger/SnesDebugger.cpp
+@@ -41,9 +41,10 @@
+ #include "Shared/MemoryOperationType.h"
+ 
+ #include <mutex>
++#include <unordered_map>
+ namespace {
+ std::atomic<bool> idaMapEnabled{false};
+-std::atomic<uint32_t> idaSeen[3][0x1000000 / 32]{};
++std::atomic<uint64_t> idaGeneration{0};
+ std::mutex idaMapMutex;
+ std::vector<uint64_t> idaPending;
+ }
+@@ -59,15 +60,34 @@
+ }
+ 
+ namespace {
+-void RecordIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags)
++void RecordIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags, uint16_t d, uint8_t db)
+ {
+ 	if(!idaMapEnabled.load(std::memory_order_relaxed)) return;
++	// Sparse per execution thread. Only new observations touch the drain lock.
++	static thread_local uint64_t generation = 0;
++	static thread_local std::unordered_map<uint32_t, uint32_t> seen;
++	uint64_t session = idaGeneration.load();
++	if(generation != session) {
++		seen.clear();
++		generation = session;
++	}
+ 	uint64_t record = DescribeIdaOpcode(address, opcode, flags);
+-	auto &word = idaSeen[record >> 40][address >> 5];
+-	uint32_t bit = uint32_t(1) << (address & 31);
+-	if(word.load(std::memory_order_relaxed) & bit) return;
++	uint32_t key = address | (uint32_t(opcode) << 24);
++	uint32_t regs = d | (uint32_t(db) << 16);
++	uint32_t &previous = seen[key];
++	uint32_t width = 1u << (26 + (record >> 40));
++	uint32_t changed = previous ^ regs;
++	uint32_t conflicts = previous ? ((changed & 0xffff ? 1u : 0u) | (changed & 0xff0000 ? 2u : 0u)) << 24 : 0;
++	bool sendRegs = !previous || (conflicts & ~previous);
++	bool sendWidth = !(previous & width);
++	if(!sendRegs && !sendWidth) return;
++	if(!previous) previous = regs;
++	previous |= width | conflicts;
+ 	std::lock_guard<std::mutex> lock(idaMapMutex);
+-	if(idaMapEnabled.load() && !(word.fetch_or(bit) & bit)) idaPending.push_back(record);
++	if(!idaMapEnabled.load() || session != idaGeneration.load()) return;
++	// Tagged companion record: D0 + conflict bits, DB, D, opcode, bus PC.
++	if(sendRegs) idaPending.push_back(0xD000000000000000ULL | (uint64_t(previous & 0x03ffffff) << 32) | key);
++	if(sendWidth) idaPending.push_back(record);
+ }
+ }
+ 
+@@ -77,9 +97,7 @@
+ 	idaMapEnabled.store(false);
+ 	idaPending.clear();
+ 	if(enabled) {
+-		for(auto &width : idaSeen) {
+-			for(auto &word : width) word.store(0, std::memory_order_relaxed);
+-		}
++		idaGeneration.fetch_add(1);
+ 		idaMapEnabled.store(true);
+ 	}
+ }
+@@ -87,10 +105,18 @@
+ uint32_t DrainIdaOpcodes(uint32_t *addresses, uint64_t *records, uint32_t capacity)
+ {
+ 	std::lock_guard<std::mutex> lock(idaMapMutex);
++	if(addresses) {
++		uint32_t count = 0;
++		while(count < capacity && !idaPending.empty()) {
++			uint64_t item = idaPending.back();
++			idaPending.pop_back();
++			if(!(item >> 56)) addresses[count++] = uint32_t(item & 0xffffff);
++		}
++		return count;
++	}
+ 	uint32_t count = std::min<uint32_t>((uint32_t)idaPending.size(), capacity);
+ 	auto start = idaPending.end() - count;
+-	if(records) std::copy(start, idaPending.end(), records);
+-	else std::transform(start, idaPending.end(), addresses, [](uint64_t entry) { return uint32_t(entry & 0xffffff); });
++	std::copy(start, idaPending.end(), records);
+ 	idaPending.resize(idaPending.size() - count);
+ 	return count;
+ }
+@@ -291,7 +317,7 @@
+ 	}
+ 
+ 	if(type == MemoryOperationType::ExecOpCode) {
+-		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS);
++		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR);
+ 		_cdlExt->ProcessOpCodeFetch();
+ 		if(_traceLogger->IsEnabled()) {
+ 			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);

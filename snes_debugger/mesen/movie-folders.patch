@@ -1,0 +1,123 @@
+--- a/UI/Config/ConfigManager.cs
++++ b/UI/Config/ConfigManager.cs
+@@ -236,6 +236,8 @@
+ 
+ 		public static string AviFolder { get { return GetFolder(DefaultAviFolder, Config.Preferences.AviFolder, Config.Preferences.OverrideAviFolder); } }
+ 		public static string MovieFolder { get { return GetFolder(DefaultMovieFolder, Config.Preferences.MovieFolder, Config.Preferences.OverrideMovieFolder); } }
++		public static string MoviePlayFolder => Directory.Exists(Config.MainWindow.LastMoviePlayFolder) ? Config.MainWindow.LastMoviePlayFolder : MovieFolder;
++		public static string MovieRecordFolder => Directory.Exists(Config.MainWindow.LastMovieRecordFolder) ? Config.MainWindow.LastMovieRecordFolder : MovieFolder;
+ 		public static string SaveFolder { get { return GetFolder(DefaultSaveDataFolder, Config.Preferences.SaveDataFolder, Config.Preferences.OverrideSaveDataFolder); } }
+ 		public static string SaveStateFolder { get { return GetFolder(DefaultSaveStateFolder, Config.Preferences.SaveStateFolder, Config.Preferences.OverrideSaveStateFolder); } }
+ 		public static string ScreenshotFolder { get { return GetFolder(DefaultScreenshotFolder, Config.Preferences.ScreenshotFolder, Config.Preferences.OverrideScreenshotFolder); } }
+--- a/UI/Config/MainWindowConfig.cs
++++ b/UI/Config/MainWindowConfig.cs
+@@ -5,5 +5,7 @@
+ {
+ 	public partial class MainWindowConfig : BaseWindowConfig<MainWindowConfig>
+ 	{
++		public string LastMoviePlayFolder { get; set; } = "";
++		public string LastMovieRecordFolder { get; set; } = "";
+ 	}
+ }
+--- a/UI/Utilities/LoadRomHelper.cs
++++ b/UI/Utilities/LoadRomHelper.cs
+@@ -135,6 +135,14 @@
+ 			return false;
+ 		}
+ 
++		public static void PlayMovie(string filename)
++		{
++			RecordApi.MoviePlay(filename);
++			if(RecordApi.MoviePlaying() && Path.GetExtension(filename).Equals("." + FileDialogHelper.MesenMovieExt, StringComparison.OrdinalIgnoreCase)) {
++				ConfigManager.Config.MainWindow.LastMoviePlayFolder = Path.GetDirectoryName(Path.GetFullPath(filename))!;
++			}
++		}
++
+ 		public static void LoadFile(string filename)
+ 		{
+ 			if(File.Exists(filename)) {
+@@ -144,7 +152,7 @@
+ 				} else if(ext == "." + FileDialogHelper.MesenSaveStateExt) {
+ 					EmuApi.LoadStateFile(filename);
+ 				} else if(EmuApi.IsRunning() && (ext == "." + FileDialogHelper.MesenMovieExt || ext == "." + FileDialogHelper.BizHawkMovieExt || ext == "." + FileDialogHelper.GbaHawkMovieExt)) {
+-					RecordApi.MoviePlay(filename);
++					PlayMovie(filename);
+ 				} else {
+ 					LoadRom(filename);
+ 				}
+--- a/UI/Utilities/ShortcutHandler.cs
++++ b/UI/Utilities/ShortcutHandler.cs
+@@ -207,7 +207,7 @@
+ 					RecordApi.MovieStop();
+ 				} else {
+ 					RecordMovieOptions options = new RecordMovieOptions(
+-						GetOutputFilename(ConfigManager.MovieFolder, "." + FileDialogHelper.MesenMovieExt),
++						GetOutputFilename(ConfigManager.MovieRecordFolder, "." + FileDialogHelper.MesenMovieExt),
+ 						ConfigManager.Config.MovieRecord.Author,
+ 						ConfigManager.Config.MovieRecord.Description,
+ 						ConfigManager.Config.MovieRecord.RecordFrom
+--- a/UI/ViewModels/MainMenuViewModel.cs
++++ b/UI/ViewModels/MainMenuViewModel.cs
+@@ -770,9 +770,9 @@
+ 						ActionType = ActionType.Play,
+ 						IsEnabled = () => IsGameRunning && !RecordApi.MovieRecording() && !RecordApi.MoviePlaying(),
+ 						OnClick = async () => {
+-							string? filename = await FileDialogHelper.OpenFile(ConfigManager.MovieFolder, wnd, FileDialogHelper.MovieFileExt);
++							string? filename = await FileDialogHelper.OpenFile(ConfigManager.MoviePlayFolder, wnd, FileDialogHelper.MovieFileExt);
+ 							if(filename != null) {
+-								RecordApi.MoviePlay(filename);
++								LoadRomHelper.PlayMovie(filename);
+ 							}
+ 						}
+ 					},
+--- a/UI/ViewModels/MovieRecordConfigViewModel.cs
++++ b/UI/ViewModels/MovieRecordConfigViewModel.cs
+@@ -16,7 +16,17 @@
+ 		{
+ 			Config = ConfigManager.Config.MovieRecord.Clone();
+ 
+-			SavePath = Path.Join(ConfigManager.MovieFolder, EmuApi.GetRomInfo().GetRomName() + "." + FileDialogHelper.MesenMovieExt);
++			SavePath = GetNewMoviePath(ConfigManager.MovieRecordFolder, EmuApi.GetRomInfo().GetRomName());
++		}
++
++		// OK starts recording immediately, without a file picker's overwrite prompt.
++		internal static string GetNewMoviePath(string folder, string name)
++		{
++			string path = Path.Combine(folder, name + "." + FileDialogHelper.MesenMovieExt);
++			for(int i = 1; File.Exists(path); i++) {
++				path = Path.Combine(folder, $"{name} ({i}).{FileDialogHelper.MesenMovieExt}");
++			}
++			return path;
+ 		}
+ 
+ 		public void SaveConfig()
+--- a/UI/Windows/MovieRecordWindow.axaml.cs
++++ b/UI/Windows/MovieRecordWindow.axaml.cs
+@@ -6,7 +6,7 @@
+ using Mesen.Interop;
+ using Mesen.Utilities;
+ using Mesen.ViewModels;
+-using System.Collections.Generic;
++using System.IO;
+ 
+ namespace Mesen.Windows
+ {
+@@ -26,7 +26,7 @@
+ 		{
+ 			MovieRecordConfigViewModel model = (MovieRecordConfigViewModel)DataContext!;
+ 
+-			string? filename = await FileDialogHelper.SaveFile(ConfigManager.MovieFolder, EmuApi.GetRomInfo().GetRomName() + "." + FileDialogHelper.MesenMovieExt, this.GetWindow(), FileDialogHelper.MesenMovieExt);
++			string? filename = await FileDialogHelper.SaveFile(Path.GetDirectoryName(model.SavePath), Path.GetFileName(model.SavePath), this.GetWindow(), FileDialogHelper.MesenMovieExt);
+ 			if(filename != null) {
+ 				model.SavePath = filename;
+ 			}
+@@ -38,6 +38,9 @@
+ 			model.SaveConfig();
+ 
+ 			RecordApi.MovieRecord(new RecordMovieOptions(model.SavePath, model.Config.Author, model.Config.Description, model.Config.RecordFrom));
++			if(RecordApi.MovieRecording()) {
++				ConfigManager.Config.MainWindow.LastMovieRecordFolder = Path.GetDirectoryName(model.SavePath)!;
++			}
+ 
+ 			Close(true);
+ 		}

@@ -39,7 +39,17 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     mesen = args.mesen.resolve()
-    for name in ("snes-watchpoints.patch", "snes-execution-map.patch", "snes-ui-ready.patch", "clock-tower-movie.patch"):
+    # The register patch extends the original map in place. Support both
+    # existing bridge checkouts and fresh upstream trees.
+    registers = ROOT / "mesen" / "snes-execution-registers.patch"
+    has_regs = subprocess.run(["git", "apply", "--reverse", "--check", str(registers)], cwd=mesen,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    status = ROOT / "mesen" / "snes-status.patch"
+    has_status = subprocess.run(["git", "apply", "--reverse", "--check", str(status)], cwd=mesen,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    execution = () if has_status else (status.name,) if has_regs else (
+        "snes-execution-map.patch", registers.name, status.name)
+    for name in ("snes-watchpoints.patch", *execution, "snes-ui-ready.patch", "standalone.patch", "clock-tower-movie.patch", "movie-rerecord.patch", "movie-folders.patch", "snes-screenshot.patch"):
         patch = ROOT / "mesen" / name
         check = subprocess.run(["git", "apply", "--reverse", "--check", str(patch)], cwd=mesen,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

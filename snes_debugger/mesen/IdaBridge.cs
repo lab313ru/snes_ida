@@ -30,6 +30,7 @@ internal sealed class IdaBridge
     [DllImport(EmuApi.DllName)] private static extern uint GetIdaOpcodes([Out] uint[] addresses, uint capacity);
     [DllImport(EmuApi.DllName)] private static extern uint GetIdaOpcodeWidths([Out] ulong[] records, uint capacity);
     [DllImport(EmuApi.DllName)] private static extern ulong GetIdaWidthAt(uint pc, byte opcode, byte flags);
+    [DllImport(EmuApi.DllName)] private static extern uint GetIdaScreenshot([Out] byte[] output, uint capacity);
     private readonly ulong[] widthBatch = new ulong[1024];
     private static IdaBridge? exitSession;
     private readonly object exitMapLock = new();
@@ -37,6 +38,79 @@ internal sealed class IdaBridge
     private int lastWidthCount;
     private readonly uint[] opcodeBatch = new uint[1024];
     private const CpuType Cpu = CpuType.Snes;
+    private static readonly string[] padButtons = { "b", "y", "select", "start", "up", "down", "left", "right", "a", "x", "l", "r" };
+    private readonly int[] inputScripts = { -1, -1 };
+    private readonly string inputMarker = "IDA input " + Guid.NewGuid().ToString("N");
+    private int budgetScript = -1;
+
+    private void ClearBudget()
+    {
+        if(budgetScript >= 0 && DebugApi.GetScriptLog(budgetScript).Contains(inputMarker))
+            DebugApi.RemoveScript(budgetScript);
+        budgetScript = -1;
+    }
+
+    private string ArmBudget(int polls)
+    {
+        if(polls <= 0 || !EmuApi.IsPaused()) throw new ArgumentException("Queue a positive poll budget while suspended");
+        ClearBudget();
+        string script = FormattableString.Invariant($@"
+            local remaining = {polls}
+            emu.addEventCallback(function()
+                if remaining > 0 then
+                    remaining = remaining - 1
+                    if remaining == 0 then emu.log('poll budget reached'); emu.breakExecution() end
+                end
+            end, emu.eventType.inputPolled)
+            emu.log('{inputMarker}')
+        ");
+        budgetScript = DebugApi.LoadScript("IDA poll budget", "", script);
+        if(budgetScript < 0 || !DebugApi.GetScriptLog(budgetScript).Contains(inputMarker)) {
+            if(budgetScript >= 0) DebugApi.RemoveScript(budgetScript);
+            budgetScript = -1;
+            throw new InvalidOperationException("Could not register the poll budget");
+        }
+        return " queued";
+    }
+
+    private void ClearInput(int port)
+    {
+        int id = inputScripts[port];
+        if(id >= 0 && DebugApi.GetScriptLog(id).Contains(inputMarker)) DebugApi.RemoveScript(id);
+        inputScripts[port] = -1;
+    }
+
+    private string QueueInput(string[] args)
+    {
+        if(args.Length != 4 || !int.TryParse(args[1], out int port) || port < 1 || port > 2
+            || !int.TryParse(args[2], out int polls) || polls < 1
+            || !uint.TryParse(args[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint mask)
+            || mask == 0 || mask > 0xfff) throw new ArgumentException("Expected INPUT port polls button-mask");
+        if(!EmuApi.IsPaused()) throw new InvalidOperationException("Suspend before queuing input");
+        port--;
+        // Only fixed button names and parsed integers enter the emulator-side callback.
+        string fields = string.Join(",", padButtons.Where((_, i) => (mask & (1u << i)) != 0).Select(b => b + "=true"));
+        string script = FormattableString.Invariant($@"
+            assert(emu.getInput({port}).start ~= nil, 'No SNES pad on this port')
+            local remaining = {polls}
+            local buttons = {{{fields}}}
+            emu.addEventCallback(function()
+                if remaining > 0 then
+                    emu.setInput(buttons, {port})
+                    remaining = remaining - 1
+                end
+            end, emu.eventType.inputPolled)
+            emu.log('{inputMarker}')
+        ");
+        int id = DebugApi.LoadScript("IDA controller input", "", script);
+        if(id < 0 || !DebugApi.GetScriptLog(id).Contains(inputMarker)) {
+            if(id >= 0) DebugApi.RemoveScript(id);
+            throw new InvalidOperationException("Could not arm input; check that a SNES pad is connected");
+        }
+        ClearInput(port);
+        inputScripts[port] = id;
+        return " queued";
+    }
     private static string? attachedRom;
     private sealed record Part(uint IdaStart, Breakpoint Bp);
     private readonly Dictionary<uint, List<Part>> owned = new();
@@ -46,6 +120,8 @@ internal sealed class IdaBridge
     private sealed record Stop(BreakEvent Event);
     private static Stop? lastStop;
     private bool resumed;
+    private static long resumeEpoch;
+    private long reportedEpoch;
 
     private void LoadRegions()
     {
@@ -126,6 +202,12 @@ internal sealed class IdaBridge
     [STAThread]
     public static int Main(string[] args)
     {
+        static bool IsStandalone(string arg) => arg.Equals("--no-ida", StringComparison.OrdinalIgnoreCase);
+        if(args.Any(IsStandalone)) {
+            Program.Standalone = true;
+            return Program.Main(args.Where(arg => !IsStandalone(arg)).ToArray());
+        }
+
         Window.WindowOpenedEvent.AddClassHandler<MainWindow>((window, opened) => {
             var notifications = new NotificationListener();
             notifications.OnNotification += PauseAtEntry;
@@ -194,6 +276,12 @@ internal sealed class IdaBridge
             // The emulation thread has joined. The map is still available even if
             // closing the main window has already closed the debugger windows.
             Volatile.Read(ref exitSession)?.PublishExitMap();
+            return;
+        }
+        if(e.NotificationType == ConsoleNotificationType.DebuggerResumed && !EmuApi.IsPaused()) {
+            // Esc can resume and hit the same breakpoint again before IDA polls.
+            Volatile.Write(ref lastStop, null);
+            Interlocked.Increment(ref resumeEpoch);
             return;
         }
         if(e.NotificationType == ConsoleNotificationType.CodeBreak) {
@@ -274,6 +362,12 @@ internal sealed class IdaBridge
                 while(true) {
                     string command = Read(2 * 4096 + 32);
                     try {
+                        // This query only reads counters. Don't wait for the UI thread
+                        // while a Mesen dialog is open or the main window is busy.
+                        if(command == "RESUMED" && attached) {
+                            Reply(Interlocked.Read(ref resumeEpoch) != session.reportedEpoch ? "OK YES" : "OK NO");
+                            continue;
+                        }
                         if(Application.Current == null) throw new InvalidOperationException("Mesen GUI is starting");
                         if(command.StartsWith("START ", StringComparison.Ordinal)) {
                             if(session.lease != null) throw new InvalidOperationException("Already attached");
@@ -345,6 +439,8 @@ internal sealed class IdaBridge
 
     private void Cleanup()
     {
+        ClearBudget();
+        for(int p = 0; p < inputScripts.Length; p++) ClearInput(p);
         Interlocked.CompareExchange(ref exitSession, null, this);
         lock(exitMapLock) {
             exitMap = null;
@@ -399,8 +495,10 @@ internal sealed class IdaBridge
                 return " " + string.Join(" ", regions.Where(r => r.Base != 0).OrderBy(r => r.Base)
                     .Select(r => $"{r.Base:X} {r.Size:X} {r.Name}"));
             case "STATE": {
+                long epoch = Interlocked.Read(ref resumeEpoch);
                 var stop = Volatile.Read(ref lastStop);
                 if(!EmuApi.IsPaused() || (resumed && stop == null)) return " RUN";
+                reportedEpoch = epoch;
                 string pc = $" {DebugApi.GetProgramCounter(Cpu, true):X}";
                 if(stop?.Event.Source == BreakSource.Breakpoint) {
                     var hit = BreakpointManager.GetBreakpointById(stop.Event.BreakpointId);
@@ -621,6 +719,48 @@ internal sealed class IdaBridge
                     default: throw new ArgumentException("Unknown SNES viewer");
                 }
                 break;
+            case "INPUT": return QueueInput(args);
+            case "POLLS": return ArmBudget(int.Parse(args[1], CultureInfo.InvariantCulture));
+            case "POLLCLEAR": ClearBudget(); return "";
+            case "POLLSTATUS":
+                return budgetScript >= 0 && DebugApi.GetScriptLog(budgetScript).Contains("poll budget reached") ? " expired" : "";
+            case "WRITEVALUE": {
+                var hit = Volatile.Read(ref lastStop);
+                if(hit?.Event.Source != BreakSource.Breakpoint) throw new InvalidOperationException("No breakpoint write");
+                return $" value {hit.Event.Operation.Value & 0xff:X2}";
+            }
+            case "SCREENSHOT": {
+                // Both bridge peers run on the same host. IDA supplies a private temporary directory.
+                string path = string.Join(" ", args.Skip(1));
+                if(!Path.IsPathFullyQualified(path) || Path.GetFileName(path) != "frame.png")
+                    throw new ArgumentException("Expected an absolute path ending in frame.png");
+                byte[] png = new byte[256 * 1024];
+                while(true) {
+                    uint pngLength = GetIdaScreenshot(png, (uint)png.Length);
+                    if(pngLength == 0 || pngLength > 64 * 1024 * 1024)
+                        throw new IOException("No rendered frame available or PNG exceeds 64 MiB");
+                    if(pngLength <= png.Length) {
+                        using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                        file.Write(png, 0, (int)pngLength);
+                        return "";
+                    }
+                    png = new byte[pngLength];
+                }
+            }
+            case "MOVIE": {
+                // RecordApi.MoviePlay power-cycles the console and starts input replay from
+                // boot, exactly like the GUI "Play Movie" menu. ROM breakpoints survive it.
+                string moviePath = string.Join(" ", args.Skip(1));
+                if(moviePath.Length == 0) throw new ArgumentException("Movie path required");
+                if(!File.Exists(moviePath)) throw new FileNotFoundException("Movie file not found", moviePath);
+                RecordApi.MoviePlay(moviePath);
+                return RecordApi.MoviePlaying() ? " playing" : "";
+            }
+            case "MOVIESTOP":
+                RecordApi.MovieStop();
+                return RecordApi.MoviePlaying() ? " playing" : "";
+            case "MOVIESTATUS":
+                return RecordApi.MoviePlaying() ? " playing" : "";
             case "DETACH": Cleanup(); break;
             case "STOP": break; // Serve stops the core and then releases the session.
             default: throw new ArgumentException("Unknown command");

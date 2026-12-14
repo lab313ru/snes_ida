@@ -3,6 +3,7 @@
 #include <idaidp.hpp>
 #include <xref.hpp>
 #include <offset.hpp>
+#include <typeinf.hpp>
 #include "ins.hpp"
 #include "snes_hint.hpp"
 #include <set>
@@ -165,14 +166,22 @@ extern int data24_id;
 extern int data24_num_fid;
 extern int data24_off_fid;
 ea_t format_offset24(qstring* out, ea_t ea, int n, uint32_t value, const refinfo_t* member_ref = nullptr);
-bool toggle_data24_offset(ea_t ea);
 bool create_data24(ea_t ea, bool offset);
+void finish_data_action();
 bool search_immediate_action(const char* name);
 
 // C (emu.cpp): the code created from the cursor is followed through addresses IDA marked as "not code"
 // when code was undefined there (U) before
 void note_user_code(ea_t ea);
-bool toggle_data24_type_member(const til_type_ref_t* ref);
+inline bool is_data24_member(const udm_t& field) {
+	tinfo_t element = field.type;
+	while (element.is_array()) element = element.get_array_element();
+	return element.is_tbyte() && element.get_size() == 3;
+}
+
+inline bool is_bank_word(const udm_t& field) {
+	return field.size == 16 && field.offset % 8 == 0 && field.type.is_integral() && !field.type.is_bool();
+}
 
 // !!! problems TODO:
 // C18A1A (C18A4F)
@@ -185,6 +194,9 @@ enum class set_offset_bank_mode_t : uint8_t {
 	SOB_CUSTOM,
 };
 
+bool toggle_data_offset(ea_t ea, set_offset_bank_mode_t mode);
+bool toggle_type_member(const til_type_ref_t* ref, set_offset_bank_mode_t mode);
+
 inline ea_t current_offset_bank(ea_t ea) {
 	const ea_t base = ea & 0xFF0000;
 	return is_mapped(base) ? base : get_segm_start_ea(ea);
@@ -194,11 +206,15 @@ inline void apply_offset_bank(ea_t ea, int operand, ea_t base, int size) {
 	ea_clr_bank(ea);
 	ea_set_bank(ea, operand, base, size);
 	plan_ea(ea);
+	// Resolve the new xref before IDA redraws the operand. Until then an
+	// unnamed structure can render as its first member, or retain an old xref.
+	if (is_code(get_flags(ea))) auto_wait_range(ea, ea + 1);
 }
 
 inline ea_t wram_offset_bank() { return get_segm_start_ea(use_mapping(0)); }
 inline ea_t zero_offset_bank() { return get_segm_start_ea(0); }
 
+ea_t choose_offset_bank(ea_t value, ea_t initial);
 void populate_operand_banks(TPopupMenu* popup, const action_activation_ctx_t& ctx);
 struct set_offset_bank_action_t : public action_handler_t {
 private:
@@ -208,12 +224,11 @@ public:
 
 	virtual int idaapi activate(action_activation_ctx_t* ctx) {
 		if (ctx->type_ref != nullptr) {
-			// a type listing (Local Types): only data24_t fields are handled here
-			toggle_data24_type_member(ctx->type_ref);
+			toggle_type_member(ctx->type_ref, _mode);
 			return 1;
 		}
-		if (toggle_data24_offset(ctx->cur_ea)) {
-			return 1; // d24: number <-> offset
+		if (toggle_data_offset(ctx->cur_ea, _mode)) {
+			return 1; // structure member or d24
 		}
 		if (create_data24(ctx->cur_ea, true)) {
 			return 1; // unexplored bytes: d24 offset
@@ -228,11 +243,12 @@ public:
 
 		insn_t insn;
 
-		ea_t op_addr = 0;
+		ea_t op_addr = ctx->cur_value;
 		ea_t start_ea = BADADDR;
 		set_offset_bank_mode_t mode = _mode;
 
 		if (is_code(get_flags(ctx->cur_ea)) && decode_insn(&insn, ctx->cur_ea)) {
+			op_addr = insn.ops[opnum].value;
 			M addrMode = static_cast<M>(insn.insnpref);
 
 			switch (addrMode) {
@@ -250,13 +266,7 @@ public:
 			start_ea = current_offset_bank(ctx->cur_ea);
 		} break;
 		case set_offset_bank_mode_t::SOB_SELECT: {
-			qstring title;
-			title.sprnt("Choose Bank for offset %a at %a", ctx->cur_value, ctx->cur_ea);
-
-			start_ea = current_offset_bank(ctx->cur_ea);
-
-			segment_t* seg = choose_segm(title.c_str(), start_ea);
-			start_ea = (seg != nullptr) ? seg->start_ea : BADADDR;
+			start_ea = choose_offset_bank(op_addr, current_offset_bank(ctx->cur_ea));
 		} break;
 		case set_offset_bank_mode_t::SOB_ZERO: {
 			start_ea = zero_offset_bank();
@@ -375,11 +385,13 @@ enum known_reg_src_t : uint8_t {
 	KRS_STATIC = 1, // derived from the code by propagate_known_regs()
 	KRS_CDL = 2,    // Mesen CDL: the instruction always ran with this value
 	KRS_MANUAL = 3, // set by the user (Shift+X)
+	KRS_MESEN = 5, // observed at this PC
+	KRS_INFERRED = 6, // propagated from an observed predecessor
 	KRS_CDL_SAME_TARGET = 4, // Mesen CDL: DB varied, but every observed value gives the same address for this operand
 	                         // (e.g. $00/$80); used for this instruction only, never propagated
 };
 
-inline bool ea_get_known_reg(ea_t ea, uchar tag, uint16_t* value, known_reg_src_t* src = nullptr) {
+inline bool ea_get_stored_reg(ea_t ea, uchar tag, uint16_t* value, known_reg_src_t* src = nullptr) {
 	nodeidx_t v = helper.altval_ea(ea, tag);
 	if (v == 0) {
 		return false;
@@ -388,6 +400,25 @@ inline bool ea_get_known_reg(ea_t ea, uchar tag, uint16_t* value, known_reg_src_
 	if (src != nullptr) {
 		uint8_t s = (uint8_t)(v >> 24);
 		*src = (s == KRS_NONE) ? KRS_CDL : (known_reg_src_t)s; // values written without a source came from the CDL plugin
+	}
+	return true;
+}
+
+inline bool ea_get_known_reg(ea_t ea, uchar tag, uint16_t* value, known_reg_src_t* src = nullptr) {
+	known_reg_src_t origin = KRS_NONE;
+	bool stored = ea_get_stored_reg(ea, tag, value, &origin);
+	if (src) *src = origin;
+	if (origin == KRS_MANUAL) return true;
+	uint64_t obs = helper.altval_ea(ea, MESEN_REG_TAG);
+	if ((obs >> 59) != (MESEN_REG_MARKER >> 59) || uint8_t(obs >> 24) != get_db_byte(ea)) return stored;
+	if (origin == KRS_INFERRED) stored = false;
+	uint64_t mixed = tag == DIRECT_PAGE_TAG ? MESEN_D_MIXED : tag == DATA_BANK_TAG ? MESEN_DB_MIXED : MESEN_PB_MIXED;
+	uint16_t actual = tag == DIRECT_PAGE_TAG ? uint16_t(obs >> 32)
+		: tag == DATA_BANK_TAG ? uint8_t(obs >> 48) : uint8_t(obs >> 16);
+	if ((obs & mixed) || (stored && *value != actual)) return false;
+	if (!stored) {
+		*value = actual;
+		if (src) *src = KRS_MESEN;
 	}
 	return true;
 }
@@ -476,7 +507,7 @@ inline bool edit_known_regs(ea_t start, ea_t end, bool is_range, uint8_t regs) {
 		if (ea_get_known_reg(start, f.tag, &v, &src)) {
 			f.text.sprnt(f.max == 0xFF ? "%02X" : "%04X", v);
 			info.cat_sprnt("%s=%s: %s\n", f.name, f.text.c_str(),
-				src == KRS_STATIC ? "derived from the code" : src == KRS_CDL ? "Mesen CDL" : src == KRS_MANUAL ? "set manually" :
+				src == KRS_INFERRED ? "inferred from Mesen control flow" : src == KRS_MESEN ? "Mesen execution" : src == KRS_STATIC ? "derived from the code" : src == KRS_CDL ? "Mesen CDL" : src == KRS_MANUAL ? "set manually" :
 				src == KRS_CDL_SAME_TARGET ? "Mesen CDL (varied, same address)" : "");
 		}
 		f.orig = f.text;
@@ -732,7 +763,23 @@ struct reg_hint_listener_t : public event_listener_t {
 			auto* view = va_arg(va, TWidget*);
 			auto* popup = va_arg(va, TPopupMenu*);
 			auto* ctx = va_arg(va, const action_activation_ctx_t*);
-			if (ctx && get_widget_type(view) == BWN_DISASM) populate_operand_banks(popup, *ctx);
+			if (ctx && ctx->type_ref && ctx->type_ref->is_udt() && ctx->type_ref->on_member()) {
+				const auto& field = ctx->type_ref->udm;
+				const char* path = "Field type/Offset/";
+				if (is_bank_word(field)) {
+					for (const char* action : { set_cur_offset_bank_action_name, set_wram_offset_bank_action_name,
+							set_zero_offset_bank_action_name, set_sel_offset_bank_action_name, set_cust_offset_bank_action_name })
+						attach_action_to_popup(view, popup, action, path, SETMENU_APP);
+				} else if (is_data24_member(field)) {
+					const action_desc_t desc = DYNACTION_DESC_LITERAL("Toggle 24-bit offset",
+						new set_cur_offset_bank_action_t(), nullptr, nullptr, -1);
+					attach_dynamic_action_to_popup(view, popup, desc, path, SETMENU_APP);
+				}
+			} else if (ctx && get_widget_type(view) == BWN_DISASM) populate_operand_banks(popup, *ctx);
+			return 0;
+		}
+		if (code == ui_postprocess_action) {
+			finish_data_action();
 			return 0;
 		}
 		if (code == ui_preprocess_action) {
@@ -811,12 +858,13 @@ struct m65816_t : public procmod_t {
 #define SHOW_REG_CMTS 0x08 // register info as listing comments (it is always available as a hint)
 	ushort idpflags = ROM_NO_BRK | ROM_NO_COP | ROM_NO_WDM;
 
-	bool in_data24_repr = false; // guards against the events caused by apply_data24_repr()
+	bool in_data24_repr = false; // guards against the events caused by refresh_struct_offsets()
 	void ensure_data24_typedef();
-	std::set<ea_t> new_tbytes; // 3-byte tbytes just created (D): turned into d24 when the analysis is idle
+	std::set<ea_t> new_tbytes; // new 3-byte tbytes awaiting conversion after the current action
 	void convert_new_tbytes();
 	void setup_data_carousel();
-	void apply_data24_repr(const char* udtname);
+	std::set<tid_t> offset_struct_types; // also refresh instances when the last offset is cleared
+	void refresh_struct_offsets(const char* udtname);
 
 	switch_bitmode_action_t switch_bitmode;
 	set_cur_offset_bank_action_t set_cur_offset_bank;
@@ -946,18 +994,21 @@ inline pb_target_t get_pb_target(ea_t insn_ea, uint32_t addr16, ea_t* target) {
 //  - long addresses: always (the address is complete)
 // An explicit bank (O) or a representation chosen by the user (offset, number...) wins.
 inline bool get_auto_data_ref(const insn_t& insn, const op_t& x, ea_t* target) {
-	if (x.type != o_mem || is_defarg(get_flags(insn.ea), x.n) || ea_get_bank(insn.ea) != BADADDR) {
+	if (x.type != o_mem || is_defarg(get_flags(insn.ea), x.n) || ea_get_bank(insn.ea) != BADADDR
+		|| is_manual_insn(insn.ea) || is_forced_operand(insn.ea, x.n)) {
 		return false;
 	}
 
 	ea_t ea = BADADDR;
 	uint16_t v;
 	M addrMode = static_cast<M>(insn.insnpref);
+	known_reg_src_t origin;
 	switch (addrMode) {
 	case M::Absd:
 	case M::Abx:
 	case M::Aby: {
-		if (insn.itype == M65816_pea || !ea_get_known_reg(insn.ea, DATA_BANK_TAG, &v)) {
+		if (insn.itype == M65816_pea || !ea_get_known_reg(insn.ea, DATA_BANK_TAG, &v, &origin)
+			|| ((origin == KRS_MESEN || origin == KRS_INFERRED) && addrMode != M::Absd)) {
 			return false;
 		}
 		ea = get_data_target(v & 0xFF, (uint32_t)x.addr & 0xFFFF);
@@ -971,7 +1022,8 @@ inline bool get_auto_data_ref(const insn_t& insn, const op_t& x, ea_t* target) {
 	case M::Idy:
 	case M::Idl:
 	case M::Idly: {
-		if (!ea_get_known_reg(insn.ea, DIRECT_PAGE_TAG, &v)) {
+		if (!ea_get_known_reg(insn.ea, DIRECT_PAGE_TAG, &v, &origin)
+			|| ((origin == KRS_MESEN || origin == KRS_INFERRED) && (addrMode != M::Dp || v != 0))) {
 			return false;
 		}
 		ea = get_data_target(0, (uint16_t)(v + (x.addr & 0xFF)));

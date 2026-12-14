@@ -1,0 +1,222 @@
+--- a/Core/Shared/MessageManager.cpp
++++ b/Core/Shared/MessageManager.cpp
+@@ -52,6 +52,7 @@
+ 	{ "MovieIncorrectConsole", u8"This movie was recorded on another console (%1) and can't be loaded." },
+ 	{ "MoviePlaying", u8"Playing movie: %1" },
+ 	{ "MovieRecordingTo", u8"Recording to: %1" },
++	{ "MovieStateMismatch", u8"Load a state saved on the current recording branch." },
+ 	{ "MovieSaved", u8"Movie saved to file: %1" },
+ 	{ "NetplayVersionMismatch", u8"Netplay client is not running the same version of Mesen and has been disconnected." },
+ 	{ "NetplayNotAllowed", u8"This action is not allowed while connected to a server." },
+--- a/Core/Shared/Movies/MovieManager.h
++++ b/Core/Shared/Movies/MovieManager.h
+@@ -34,4 +34,5 @@
+ 	void Stop();
+ 	bool Playing();
+ 	bool Recording();
++	shared_ptr<MovieRecorder> GetRecorder() { return _recorder.lock(); }
+ };
+\ No newline at end of file
+--- a/Core/Shared/Movies/MovieRecorder.cpp
++++ b/Core/Shared/Movies/MovieRecorder.cpp
+@@ -3,6 +3,7 @@
+ #include "Utilities/HexUtilities.h"
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/ZipWriter.h"
++#include "Utilities/sha1.h"
+ #include "Utilities/VirtualFile.h"
+ #include "Shared/MessageManager.h"
+ #include "Shared/BaseControlManager.h"
+@@ -39,6 +40,7 @@
+ 	_inputData = stringstream();
+ 	_saveStateData = stringstream();
+ 	_hasSaveState = false;
++	_checkpoints.clear();
+ 
+ 	if(!_writer->Initialize(_filename)) {
+ 		MessageManager::DisplayMessage("Movies", "CouldNotWriteToFile", FolderUtilities::GetFilename(_filename, true));
+@@ -173,6 +175,51 @@
+ 	return false;
+ }
+ 
++// SaveStateManager holds the emulator lock while sampling or restoring a checkpoint.
++// Store a byte position because a controller poll can have variable-length text.
++void MovieRecorder::SaveCheckpoint(const string& path, const string& hash)
++{
++	_checkpoints[path] = { hash, (size_t)_inputData.tellp() };
++}
++
++optional<size_t> MovieRecorder::FindCheckpoint(const string& path, istream& state)
++{
++	auto it = _checkpoints.find(path);
++	if(it == _checkpoints.end()) {
++		return std::nullopt;
++	}
++
++	// A slot may have been replaced outside this recording.
++	string hash = SHA1::GetHash(state);
++	if(state.bad() || hash != it->second.StateHash) {
++		return std::nullopt;
++	}
++	state.clear();
++	state.seekg(0);
++	if(!state) {
++		return std::nullopt;
++	}
++	return it->second.InputBytes;
++}
++
++void MovieRecorder::RestoreCheckpoint(size_t inputBytes)
++{
++	// seekp alone leaves the discarded tail in Input.txt if the new run is shorter.
++	string inputs = _inputData.str();
++	inputs.resize(inputBytes);
++	_inputData.str(inputs);
++	_inputData.clear();
++	_inputData.seekp(0, ios::end);
++
++	for(auto it = _checkpoints.begin(); it != _checkpoints.end();) {
++		if(it->second.InputBytes > inputBytes) {
++			it = _checkpoints.erase(it);
++		} else {
++			++it;
++		}
++	}
++}
++
+ void MovieRecorder::RecordInput(vector<shared_ptr<BaseControlDevice>> devices)
+ {
+ 	for(shared_ptr<BaseControlDevice>& device : devices) {
+--- a/Core/Shared/Movies/MovieRecorder.h
++++ b/Core/Shared/Movies/MovieRecorder.h
+@@ -23,6 +23,11 @@
+ 	unique_ptr<ZipWriter> _writer;
+ 	std::unordered_map<string, vector<uint8_t>> _batteryData;
+ 	stringstream _inputData;
++	struct Checkpoint {
++		string StateHash;
++		size_t InputBytes;
++	};
++	std::unordered_map<string, Checkpoint> _checkpoints;
+ 	bool _hasSaveState = false;
+ 	stringstream _saveStateData;
+ 
+@@ -37,6 +42,9 @@
+ 
+ 	bool Record(RecordMovieOptions options);
+ 	bool Stop();
++	void SaveCheckpoint(const string& path, const string& hash);
++	optional<size_t> FindCheckpoint(const string& path, istream& state);
++	void RestoreCheckpoint(size_t inputBytes);
+ 
+ 	// Inherited via IInputRecorder
+ 	void RecordInput(vector<shared_ptr<BaseControlDevice>> devices) override;
+--- a/Core/Shared/SaveStateManager.cpp
++++ b/Core/Shared/SaveStateManager.cpp
+@@ -1,6 +1,7 @@
+ #include "pch.h"
+ #include "Utilities/FolderUtilities.h"
+ #include "Utilities/ZipWriter.h"
++#include "Utilities/sha1.h"
+ #include "Utilities/ZipReader.h"
+ #include "Utilities/PNGHelper.h"
+ #include "Shared/SaveStateManager.h"
+@@ -89,10 +90,24 @@
+ 	if(file) {
+ 		{
+ 			auto lock = _emu->AcquireLock();
+-			SaveState(file);
++			auto recorder = _emu->GetMovieManager()->GetRecorder();
++			stringstream state;
++			if(recorder) {
++				SaveState(state);
++				file << state.rdbuf();
++			} else {
++				SaveState(file);
++			}
++			file.close();
++			if(!file) {
++				return false;
++			}
++			if(recorder) {
++				state.seekg(0);
++				recorder->SaveCheckpoint(filepath, SHA1::GetHash(state));
++			}
+ 			_emu->ProcessEvent(EventType::StateSaved);
+ 		}
+-		file.close();
+ 
+ 		if(showSuccessMessage) {
+ 			MessageManager::DisplayMessage("SaveStates", "SaveStateSavedFile", filepath);
+@@ -152,7 +167,7 @@
+ 	return false;
+ }
+ 
+-bool SaveStateManager::LoadState(istream& stream)
++bool SaveStateManager::LoadState(istream& stream, const string& filepath)
+ {
+ 	if(!_emu->IsRunning()) {
+ 		//Can't load a state if no game is running
+@@ -160,6 +175,16 @@
+ 	} else if(_emu->GetGameClient()->Connected()) {
+ 		MessageManager::DisplayMessage("Netplay", "NetplayNotAllowed");
+ 		return false;
++	}
++
++	auto recorder = _emu->GetMovieManager()->GetRecorder();
++	optional<size_t> checkpoint;
++	if(recorder) {
++		checkpoint = recorder->FindCheckpoint(filepath, stream);
++		if(!checkpoint) {
++			MessageManager::DisplayMessage("Movies", "MovieStateMismatch");
++			return false;
++		}
+ 	}
+ 
+ 	char header[3];
+@@ -206,9 +231,11 @@
+ 		DeserializeResult result = _emu->Deserialize(stream, fileFormatVersion, false, stateConsoleType);
+ 
+ 		if(result == DeserializeResult::Success) {
+-			//Stop any movie that might have been playing/recording if a state is loaded
+-			//(Note: Loading a state is disabled in the UI while a movie is playing/recording)
+-			_emu->GetMovieManager()->Stop();
++			if(recorder) {
++				recorder->RestoreCheckpoint(*checkpoint);
++			} else {
++				_emu->GetMovieManager()->Stop();
++			}
+ 
+ 			if(_emu->IsPaused() && !_emu->GetVideoRenderer()->IsRecording()) {
+ 				//Only send the saved frame if the emulation is paused and no avi recording is in progress
+@@ -234,7 +261,7 @@
+ 	if(file.good()) {
+ 		{
+ 			auto lock = _emu->AcquireLock();
+-			result = LoadState(file);
++			result = LoadState(file, filepath);
+ 			if(result) {
+ 				_emu->ProcessEvent(EventType::StateLoaded);
+ 			}
+--- a/Core/Shared/SaveStateManager.h
++++ b/Core/Shared/SaveStateManager.h
+@@ -34,7 +34,7 @@
+ 	void SaveState(ostream& stream);
+ 	bool SaveState(string filepath, bool showSuccessMessage = true);
+ 	void SaveState(int stateIndex, bool displayMessage = true);
+-	bool LoadState(istream& stream);
++	bool LoadState(istream& stream, const string& filepath = "");
+ 	bool LoadState(string filepath, bool showSuccessMessage = true);
+ 	bool LoadState(int stateIndex);
+ 
+--- a/Core/Shared/ShortcutKeyHandler.cpp
++++ b/Core/Shared/ShortcutKeyHandler.cpp
+@@ -201,6 +201,8 @@
+ 		case EmulatorShortcut::LoadStateDialog:
+ 		case EmulatorShortcut::LoadStateFromFile:
+ 		case EmulatorShortcut::LoadState:
++			return isRunning && !isNetplayClient && !isMoviePlaying;
++
+ 		case EmulatorShortcut::LoadLastSession:
+ 			return isRunning && !isNetplayClient && !isMovieActive;
+ 

@@ -6,6 +6,13 @@
 
 constexpr char snes_processor_node[] = "$ 65816";
 constexpr char FLAGS_BITMODE_TAG = 'P';
+// Executed bus PC (24), opcode (8), D (16), DB (8), then D/DB/PB
+// disagreement bits and the record marker. Separate from editable tags.
+constexpr char MESEN_REG_TAG = 'V';
+constexpr uint64_t MESEN_REG_MARKER = 0xD000000000000000ULL;
+constexpr uint64_t MESEN_D_MIXED = 1ULL << 56;
+constexpr uint64_t MESEN_DB_MIXED = 1ULL << 57;
+constexpr uint64_t MESEN_PB_MIXED = 1ULL << 58;
 
 inline uint8_t stored_mode_flags(const netnode &node, ea_t ea) {
   const uint8_t flags = node.charval_ea(ea, FLAGS_BITMODE_TAG);

@@ -1,0 +1,58 @@
+--- a/Core/SNES/Debugger/SnesDebugger.cpp
++++ b/Core/SNES/Debugger/SnesDebugger.cpp
+@@ -60,12 +60,13 @@
+ }
+ 
+ namespace {
+-void RecordIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags, uint16_t d, uint8_t db)
++void RecordIdaOpcode(uint32_t address, uint8_t opcode, uint8_t flags, uint16_t d, uint8_t db, bool emulation)
+ {
+ 	if(!idaMapEnabled.load(std::memory_order_relaxed)) return;
+ 	// Sparse per execution thread. Only new observations touch the drain lock.
+ 	static thread_local uint64_t generation = 0;
+-	static thread_local std::unordered_map<uint32_t, uint32_t> seen;
++	struct Sample { uint32_t regs = 0; uint16_t status = 0, mixed = 0; };
++	static thread_local std::unordered_map<uint32_t, Sample> seen;
+ 	uint64_t session = idaGeneration.load();
+ 	if(generation != session) {
+ 		seen.clear();
+@@ -74,13 +75,19 @@
+ 	uint64_t record = DescribeIdaOpcode(address, opcode, flags);
+ 	uint32_t key = address | (uint32_t(opcode) << 24);
+ 	uint32_t regs = d | (uint32_t(db) << 16);
+-	uint32_t &previous = seen[key];
++	auto &sample = seen[key];
++	uint32_t &previous = sample.regs;
++	uint16_t status = flags | (emulation ? 0x100 : 0);
++	if(!previous) sample.status = status;
++	uint16_t mixed = sample.mixed | (sample.status ^ status);
++	bool sendStatus = !previous || mixed != sample.mixed;
++	sample.mixed = mixed;
+ 	uint32_t width = 1u << (26 + (record >> 40));
+ 	uint32_t changed = previous ^ regs;
+ 	uint32_t conflicts = previous ? ((changed & 0xffff ? 1u : 0u) | (changed & 0xff0000 ? 2u : 0u)) << 24 : 0;
+ 	bool sendRegs = !previous || (conflicts & ~previous);
+ 	bool sendWidth = !(previous & width);
+-	if(!sendRegs && !sendWidth) return;
++	if(!sendRegs && !sendWidth && !sendStatus) return;
+ 	if(!previous) previous = regs;
+ 	previous |= width | conflicts;
+ 	std::lock_guard<std::mutex> lock(idaMapMutex);
+@@ -88,6 +95,8 @@
+ 	// Tagged companion record: D0 + conflict bits, DB, D, opcode, bus PC.
+ 	if(sendRegs) idaPending.push_back(0xD000000000000000ULL | (uint64_t(previous & 0x03ffffff) << 32) | key);
+ 	if(sendWidth) idaPending.push_back(record);
++	// Status before execution: P and E plus sticky disagreement bits.
++	if(sendStatus) idaPending.push_back(0xE000000000000000ULL | (uint64_t(mixed) << 41) | (uint64_t(sample.status) << 32) | key);
+ }
+ }
+ 
+@@ -317,7 +326,7 @@
+ 	}
+ 
+ 	if(type == MemoryOperationType::ExecOpCode) {
+-		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR);
++		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR, state.EmulationMode);
+ 		_cdlExt->ProcessOpCodeFetch();
+ 		if(_traceLogger->IsEnabled()) {
+ 			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);

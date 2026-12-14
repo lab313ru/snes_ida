@@ -1,0 +1,33 @@
+--- a/UI/Program.cs
++++ b/UI/Program.cs
+@@ -22,6 +22,7 @@
+ 		// SynchronizationContext-reliant code before AppMain is called: things aren't initialized
+ 		// yet and stuff might break.
+ 
++		internal static bool Standalone { get; set; }
+ 		public static string OriginalFolder { get; private set; }
+ 		public static string[] CommandLineArgs { get; private set; } = Array.Empty<string>();
+ 
+@@ -59,7 +60,7 @@
+ 				BuildAvaloniaApp().StartWithClassicDesktopLifetime(args, ShutdownMode.OnMainWindowClose);
+ 				if(File.Exists(ConfigManager.GetConfigFile())) {
+ 					//Configuration done, restart process
+-					Process.Start(Program.ExePath);
++					Process.Start(Program.ExePath, Standalone ? "--no-ida" : "");
+ 				}
+ 				return 0;
+ 			}
+@@ -75,8 +76,11 @@
+ 			}
+ 
+ 			using SingleInstance instance = SingleInstance.Instance;
+-			instance.Init(args);
+-			if(instance.FirstInstance) {
++			// A standalone ROM must never be forwarded to a debugger session.
++			if(!Standalone) {
++				instance.Init(args);
++			}
++			if(Standalone || instance.FirstInstance) {
+ 				Program.CommandLineArgs = (string[])args.Clone();
+ 				BuildAvaloniaApp().StartWithClassicDesktopLifetime(args, ShutdownMode.OnMainWindowClose);
+ 			}
