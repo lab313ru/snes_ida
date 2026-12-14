@@ -680,13 +680,28 @@ bool create_data24(ea_t ea, bool offset) {
 // whatever is defined there, and both results are merged. The value of another bank addressing the same memory
 // (a mirror) is searched as well. A match inside an instruction is reported as the instruction.
 static uval_t imm_value = 0;
-static ushort imm_opts = 0; // 1: search up, 2: find all occurrences
+static ushort imm_opts = 0;
 static bool imm_valid = false;
 static ea_t imm_last = BADADDR; // the last match: the next search continues from it when the cursor is still there
 
-static constexpr ushort IMM_OPERANDS = 4;
-static constexpr ushort IMM_FIELDS = 8;
-static constexpr ushort IMM_FILTERS = IMM_OPERANDS | IMM_FIELDS;
+static constexpr ushort IMM_OPERANDS = 1;
+static constexpr ushort IMM_FIELDS = 2;
+static constexpr ushort IMM_DATA = 4;
+static constexpr ushort IMM_UNDEFINED = 8;
+static constexpr ushort IMM_FILTERS = IMM_OPERANDS | IMM_FIELDS | IMM_DATA | IMM_UNDEFINED;
+
+static size_t numeric_width(ea_t head, flags64_t flags) {
+  if (is_byte(flags)) return 1;
+  if (is_word(flags)) return 2;
+  if (is_tbyte(flags)) return 3;
+  if (is_dword(flags)) return 4;
+  if (is_qword(flags)) return 8;
+  if (is_custom(flags) && data24_id > 0) {
+    custom_data_type_ids_t ids;
+    if (get_custom_data_type_ids(&ids, head) >= 0 && ids.dtid == data24_id) return 3;
+  }
+  return 0;
+}
 
 // Offsets in data items are byte addresses. Match complete, initialized
 // fields only, including elements in nested arrays, never padding.
@@ -699,6 +714,33 @@ struct field_search_t {
 
   explicit field_search_t(uval_t v)
     : value(v), canonical(v <= 0xFFFFFF ? data24_target(uint32_t(v)) : BADADDR) {}
+
+  bool matches(ea_t ea, size_t size, uval_t& raw) const {
+    raw = 0;
+    for (size_t i = 0; i < size; ++i) {
+      if (!is_loaded(ea + i)) return false;
+      raw |= uval_t(get_byte(ea + i)) << (8 * i);
+    }
+    if (raw != value && !(size == 3 && canonical != BADADDR && (raw & 0xFFFF) == (value & 0xFFFF)
+        && data24_target(uint32_t(raw)) == canonical)) return false;
+    return true;
+  }
+
+  void numeric(ea_t head, size_t stride) {
+    if (!stride || stride > sizeof(uval_t)) return;
+    const size_t count = get_item_size(head) / stride;
+    for (size_t i = 0; i < count; ++i) {
+      if (i && i % 1024 == 0 && user_cancelled()) { cancelled = true; break; }
+      const ea_t ea = head + i * stride;
+      uval_t raw;
+      if (!matches(ea, stride, raw)) continue;
+      qstring text;
+      text.sprnt("%u-bit data", unsigned(stride * 8));
+      if (count > 1) text.cat_sprnt("[%u]", unsigned(i));
+      text.cat_sprnt(" = $%llX", (unsigned long long)raw);
+      hits.emplace(ea, text);
+    }
+  }
 
   void visit(const tinfo_t& type, ea_t ea, size_t size, unsigned depth) {
     if (depth > 64 || size == 0 || cancelled) return;
@@ -718,13 +760,8 @@ struct field_search_t {
       }
     } else if (size <= sizeof(uval_t) && (type.is_integral() || type.is_enum()
                || type.is_bool() || type.is_ptr() || (size == 3 && type.is_tbyte()))) {
-      uval_t raw = 0;
-      for (size_t i = 0; i < size; ++i) {
-        if (!is_loaded(ea + i)) return;
-        raw |= uval_t(get_byte(ea + i)) << (8 * i);
-      }
-      if (raw != value && !(size == 3 && canonical != BADADDR && (raw & 0xFFFF) == (value & 0xFFFF)
-          && data24_target(uint32_t(raw)) == canonical)) return;
+      uval_t raw;
+      if (!matches(ea, size, raw)) return;
       qstring text(path);
       text.cat_sprnt(" = $%llX", (unsigned long long)raw);
       hits.emplace(ea, text);
@@ -745,57 +782,6 @@ struct field_search_t {
   }
 };
 
-// Both Find All and repeat search use the same decoded item boundaries.
-static ea_t find_filtered_imm(uval_t value, ea_t cursor, bool up, eavec_t* all,
-                              std::map<ea_t, qstring>* descriptions) {
-  const ea_t low = inf_get_min_ea(), high = inf_get_max_ea();
-  field_search_t fields(value);
-  ea_t head = all ? low : get_item_head(cursor);
-  size_t steps = 0;
-  while (head != BADADDR && head >= low && head < high) {
-    if ((steps++ % 512 == 0 && user_cancelled()) || fields.cancelled) break;
-    const flags64_t flags = get_flags(head);
-    if ((imm_opts & IMM_OPERANDS) && is_code(flags) && (all || (up ? head < cursor : head > cursor))) {
-      insn_t insn;
-      if (decode_insn(&insn, head) > 0) {
-        for (const op_t& op : insn.ops) {
-          if (op.type == o_void) break;
-          // Match the encoded address before bank, direct-page or index adjustments.
-          if (op.type == o_imm ? op.value != value : (op.type != o_mem || op.addr != value)) continue;
-          if (!all) return head;
-          all->push_back(head);
-          break;
-        }
-      }
-    } else if ((imm_opts & IMM_FIELDS) && is_struct(flags)) {
-      opinfo_t oi;
-      tinfo_t type;
-      if ((get_opinfo(&oi, head, 0, flags) && type.get_type_by_tid(oi.tid)) || get_tinfo(&type, head)) {
-        fields.hits.clear();
-        fields.path.clear();
-        if (!type.get_type_name(&fields.path)) fields.path = "struct";
-        fields.elements(type, head, get_item_size(head), false, 0);
-        if (all) {
-          for (auto& hit : fields.hits) {
-            all->push_back(hit.first);
-            descriptions->emplace(hit.first, std::move(hit.second));
-          }
-        } else {
-          auto it = up ? fields.hits.lower_bound(cursor) : fields.hits.upper_bound(cursor);
-          if (up && it != fields.hits.begin()) --it;
-          if (it != fields.hits.end() && (!up || it->first < cursor)) {
-            // Collapsed structures share one listing line for all fields.
-            msg("%a: %s\n", it->first, it->second.c_str());
-            return it->first;
-          }
-        }
-      }
-    }
-    head = up ? prev_head(head, low) : next_head(head, high);
-  }
-  return BADADDR;
-}
-
 // the 3-byte patterns of the value: the value itself and its mirrors
 static void imm_patterns(compiled_binpat_vec_t* pats, uval_t value) {
   if (value > 0xFFFFFF) {
@@ -814,21 +800,116 @@ static void imm_patterns(compiled_binpat_vec_t* pats, uval_t value) {
   }
 }
 
+static size_t imm_byte_width(uval_t value) {
+  size_t width = 1;
+  while (value > 0xFF) {
+    ++width;
+    value >>= 8;
+  }
+  return width;
+}
+
+// Unknown bytes have no element width. Use the shortest little-endian
+// representation, allowing overlaps but never crossing an item or segment.
+static ea_t find_undefined(uval_t value, ea_t start, eavec_t* all) {
+  compiled_binpat_vec_t pats;
+  const size_t width = imm_byte_width(value);
+  if (width == 3) {
+    imm_patterns(&pats, value);
+  } else {
+    compiled_binpat_t& pat = pats.push_back();
+    for (size_t i = 0; i < width; ++i) pat.bytes.push_back(uchar(value >> (8 * i)));
+  }
+  for (ea_t base = get_first_segment_ea(); base != BADADDR; base = get_next_segment_ea(base)) {
+    segment_info_t seg;
+    if (!get_segment_info(&seg, base)) continue;
+    ea_t pos = qmax(start, base);
+    const ea_t end = seg.end_ea;
+    while (pos < end && end - pos >= width) {
+      if (user_cancelled()) return BADADDR;
+      ea_t ea = bin_search(pos, end, pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
+      if (ea == BADADDR || ea >= end || end - ea < width) break;
+      pos = ea + 1;
+      size_t i = 0;
+      for (; i < width; ++i) {
+        if (!is_loaded(ea + i) || !is_unknown(get_flags(ea + i))) {
+          pos = get_item_end(ea + i);
+          break;
+        }
+      }
+      if (i != width) continue;
+      if (!all) return ea;
+      all->push_back(ea);
+    }
+  }
+  return BADADDR;
+}
+
+// Alt+I collects all hits. Ctrl+I stops at the next match after the cursor.
+static ea_t find_filtered_imm(uval_t value, ea_t cursor, eavec_t* all,
+                              std::map<ea_t, qstring>* descriptions) {
+  const ea_t low = inf_get_min_ea();
+  const ea_t unknown = (imm_opts & IMM_UNDEFINED)
+    ? find_undefined(value, all ? low : cursor + 1, all) : BADADDR;
+  if (!(imm_opts & (IMM_OPERANDS | IMM_FIELDS | IMM_DATA))) return unknown;
+  const ea_t high = qmin(inf_get_max_ea(), unknown);
+  field_search_t fields(value);
+  ea_t head = all ? low : get_item_head(cursor);
+  size_t steps = 0;
+  while (head != BADADDR && head >= low && head < high) {
+    if ((steps++ % 512 == 0 && user_cancelled()) || fields.cancelled) break;
+    const flags64_t flags = get_flags(head);
+    if ((imm_opts & IMM_OPERANDS) && is_code(flags) && (all || head > cursor)) {
+      insn_t insn;
+      if (decode_insn(&insn, head) > 0) {
+        for (const op_t& op : insn.ops) {
+          if (op.type == o_void) break;
+          // Match the encoded address before bank, direct-page or index adjustments.
+          if (op.type == o_imm ? op.value != value : (op.type != o_mem || op.addr != value)) continue;
+          if (!all) return head;
+          all->push_back(head);
+          break;
+        }
+      }
+    } else if (is_data(flags)) {
+      fields.hits.clear();
+      if ((imm_opts & IMM_FIELDS) && is_struct(flags)) {
+        opinfo_t oi;
+        tinfo_t type;
+        if ((get_opinfo(&oi, head, 0, flags) && type.get_type_by_tid(oi.tid)) || get_tinfo(&type, head)) {
+          fields.path.clear();
+          if (!type.get_type_name(&fields.path)) fields.path = "struct";
+          fields.elements(type, head, get_item_size(head), false, 0);
+        }
+      } else if (imm_opts & IMM_DATA) {
+        fields.numeric(head, numeric_width(head, flags));
+      }
+      if (all) {
+        for (auto& hit : fields.hits) {
+          all->push_back(hit.first);
+          descriptions->emplace(hit.first, std::move(hit.second));
+        }
+      } else {
+        auto it = fields.hits.upper_bound(cursor);
+        if (it != fields.hits.end()) {
+          msg("%a: %s\n", it->first, it->second.c_str());
+          return it->first;
+        }
+      }
+    }
+    head = next_head(head, high);
+  }
+  return unknown;
+}
+
 // a byte match is reported as the instruction it is a part of
 static ea_t imm_report_ea(ea_t ea) {
   ea_t head = get_item_head(ea);
   return is_code(get_flags(head)) ? head : ea;
 }
 
-// the next (or previous) 3 bytes forming the value after ea, BADADDR when there are none
-static ea_t find_imm_bytes(ea_t ea, bool up, const compiled_binpat_vec_t& pats) {
-  if (pats.empty()) {
-    return BADADDR;
-  }
-  if (up) {
-    ea_t found = bin_search(inf_get_min_ea(), ea, pats, BIN_SEARCH_BACKWARD | BIN_SEARCH_NOSHOW);
-    return found == BADADDR ? BADADDR : imm_report_ea(found);
-  }
+static ea_t find_imm_bytes(ea_t ea, const compiled_binpat_vec_t& pats) {
+  if (pats.empty()) return BADADDR;
   for (ea_t from = ea + 1; from < inf_get_max_ea(); ) {
     ea_t found = bin_search(from, inf_get_max_ea(), pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
     if (found == BADADDR) {
@@ -843,19 +924,19 @@ static ea_t find_imm_bytes(ea_t ea, bool up, const compiled_binpat_vec_t& pats) 
   return BADADDR;
 }
 
-// the next (or previous) match after ea: an IDA one or a 3-byte one, whichever is closer
-static ea_t find_imm_next(ea_t ea, bool up, uval_t value) {
+// the next match after ea: an IDA one or a 3-byte one, whichever is closer
+static ea_t find_imm_next(ea_t ea, uval_t value) {
   compiled_binpat_vec_t pats;
   imm_patterns(&pats, value);
-  ea_t ida = find_imm(ea, (up ? SEARCH_UP : SEARCH_DOWN) | SEARCH_NEXT | SEARCH_NOSHOW, value);
-  ea_t bytes = find_imm_bytes(ea, up, pats);
+  ea_t ida = find_imm(ea, SEARCH_DOWN | SEARCH_NEXT | SEARCH_NOSHOW, value);
+  ea_t bytes = find_imm_bytes(ea, pats);
   if (ida == BADADDR) {
     return bytes;
   }
   if (bytes == BADADDR) {
     return ida;
   }
-  return up ? qmax(ida, bytes) : qmin(ida, bytes);
+  return qmin(ida, bytes);
 }
 
 static const int imm_widths[] = { CHCOL_HEX | 10, 60 };
@@ -881,7 +962,12 @@ struct imm_chooser_t : public chooser_t {
     (*cols)[0].sprnt("%a", list[n]);
     const auto it = descriptions.find(list[n]);
     if (it != descriptions.end()) (*cols)[1] = it->second;
-    else generate_disasm_line(&(*cols)[1], list[n], GENDSM_REMOVE_TAGS);
+    else if ((search_opts & IMM_UNDEFINED) && is_unknown(get_flags(list[n]))) {
+      uval_t raw = 0;
+      const size_t width = imm_byte_width(search_value);
+      for (size_t i = 0; i < width; ++i) raw |= uval_t(get_byte(list[n] + i)) << (8 * i);
+      (*cols)[1].sprnt("%u-bit undefined data = $%llX", unsigned(width * 8), (unsigned long long)raw);
+    } else generate_disasm_line(&(*cols)[1], list[n], GENDSM_REMOVE_TAGS);
   }
   virtual cbret_t idaapi enter(size_t n) override {
     if (n < list.size()) {
@@ -904,11 +990,13 @@ static void find_imm_all(uval_t value) {
   title.sprnt("Occurrences of: %a", value);
   if (imm_opts & IMM_OPERANDS) title.append(" [operands]");
   if (imm_opts & IMM_FIELDS) title.append(" [fields]");
+  if (imm_opts & IMM_DATA) title.append(" [data]");
+  if (imm_opts & IMM_UNDEFINED) title.append(" [undefined]");
   imm_chooser_t* ch = new imm_chooser_t(title);
 
   show_wait_box("Searching for the immediate value...");
   if (imm_opts & IMM_FILTERS) {
-    find_filtered_imm(value, BADADDR, false, &ch->list, &ch->descriptions);
+    find_filtered_imm(value, BADADDR, &ch->list, &ch->descriptions);
   } else {
     ea_t found = find_imm(inf_get_min_ea(), SEARCH_DOWN | SEARCH_NOSHOW, value);
     while (found != BADADDR && !user_cancelled()) {
@@ -938,7 +1026,6 @@ static void find_imm_all(uval_t value) {
 }
 
 static void find_imm_from_screen() {
-  bool up = (imm_opts & 1) != 0;
   ea_t ea = get_screen_ea();
   // the cursor is still on the item of the last match (e.g. a table): continue from the match itself
   if (imm_last != BADADDR && get_item_head(imm_last) == get_item_head(ea)) {
@@ -946,8 +1033,8 @@ static void find_imm_from_screen() {
   }
   show_wait_box("Searching for the immediate value...");
   ea_t found = (imm_opts & IMM_FILTERS)
-    ? find_filtered_imm(imm_value, ea, up, nullptr, nullptr)
-    : find_imm_next(ea, up, imm_value);
+    ? find_filtered_imm(imm_value, ea, nullptr, nullptr)
+    : find_imm_next(ea, imm_value);
   hide_wait_box();
   if (found == BADADDR) {
     msg("Search failed: immediate value %a not found\n", imm_value);
@@ -972,13 +1059,13 @@ bool search_immediate_action(const char* name) {
       "Search for immediate value\n"
       "\n"
       "<~V~alue to search:N::32::>\n"
-      "<Search ~U~p:C>\n"
-      "<~F~ind all occurrences:C>\n"
       "<#Match immediate values and memory addresses, including indexed operands.#Instruction ~o~perands:C>\n"
-      "<#Match whole numeric fields, including nested structures and arrays.#~S~tructure fields:C>>\n"
+      "<#Match whole numeric fields, including nested structures and arrays.#~S~tructure fields:C>\n"
+      "<#Match whole numeric items and array elements outside structures.#~D~efined data:C>\n"
+      "<#Match the shortest little-endian byte sequence in unexplored data.#~U~ndefined data:C>>\n"
       "\n"
-      "Select either or both sources to restrict the search.\n"
-      "Leave both unchecked to include data and raw byte matches.\n";
+      "Find all matches in the selected sources.\n"
+      "Leave all unchecked for IDA search plus raw 24-bit matches.\n";
     uval_t value = imm_value;
     ushort opts = imm_opts;
     if (ask_form(form, &value, &opts) <= 0) {
@@ -988,10 +1075,8 @@ bool search_immediate_action(const char* name) {
     imm_opts = opts;
     imm_valid = true;
     imm_last = BADADDR;
-    if (opts & 2) {
-      find_imm_all(value);
-      return true;
-    }
+    find_imm_all(value);
+    return true;
   }
   find_imm_from_screen();
   return true;

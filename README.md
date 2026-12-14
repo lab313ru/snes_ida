@@ -212,15 +212,34 @@ has no other 3-byte scalar type a field could be based on.)
 
 ## Search by value
 
-Press `Alt+I` and choose **Find all occurrences** for a results list. Double-click a row to jump to it.
-`Ctrl+I` repeats the search from the cursor. **Search Up** reverses the direction.
+Press `Alt+I`, enter a value and select any combination of sources. IDA lists all matches
+across the database. Double-click a row to jump to it. `Ctrl+I` moves forward to the next
+match from the cursor using the same filters.
+
+### Search data only
+
+Check **Defined data** and **Undefined data** to search outside instructions and structures.
+To include applied structures too, also check **Structure fields**. Leave **Instruction operands** off.
+
+![Alt+I with both data sources selected for 0xEF](docs/screenshots/data-search.png)
+
+- **Defined data** compares whole numeric items and individual array elements (8, 16, 24, 32 or
+  64 bits, including `d24`). Searching for `0xEF` finds `dw $00EF` and skips `dw $01EF`.
+  Strings, alignment and structure padding are excluded.
+- **Undefined data** searches loaded, unexplored bytes using the shortest little-endian encoding.
+  `0x00EF` searches for one byte (`EF`), while `0xD084` searches for `84 D0`. Matches may overlap
+  but cannot cross a defined item or segment boundary. Three-byte searches include SNES mirrors.
+
+The first result below is array element 658. The following rows are individual unexplored bytes.
+
+![Defined array element and undefined bytes matching EF](docs/screenshots/data-results.png)
 
 ### Find an operand even after naming it
 
 Enter `0xEF` and check **Instruction operands**. This searches the encoded value of immediate
 and memory operands, including indexed addresses. It skips branch targets and standalone data.
 
-![Alt+I dialog with 0xEF, Find all occurrences and Instruction operands selected](docs/screenshots/operand-search.png)
+![Alt+I dialog with 0xEF and Instruction operands selected](docs/screenshots/operand-search.png)
 
 The result at `$C022D9` is displayed as `LDA.W #ROM_BANK_EF`. The operand still encodes `$00EF`.
 The same search also matches `LDA.W $00EF`, `STA.W $00EF` and `LDA.W $00EF,X` wherever they occur.
@@ -241,7 +260,7 @@ addresses and indexes even when IDA collapses the entire room into one line. Whe
 
 ![hotspots index 0 at C0C1DD and index 1 at C0C1E0 both contain C06DF6](docs/screenshots/field-results.png)
 
-Check **both** filters to combine instruction and field matches. Leave **both unchecked** for
+Leave **all four sources unchecked** for
 IDA's standard search plus raw three-byte matches and mirrors. This can find untyped pointer
 tables, but it can also match unrelated bytes in graphics or text.
 

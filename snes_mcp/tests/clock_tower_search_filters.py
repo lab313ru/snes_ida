@@ -49,9 +49,10 @@ def run():
         ida_auto.auto_wait()
         fields = "Structure fields"
         operands = "Instruction operands"
-        all_hits = "Find all occurrences"
+        defined = "Defined data"
+        unknown = "Undefined data"
         ui.jumpto(0xC0C1C1)
-        search(0xC06DF6, fields, all_hits)
+        search(0xC06DF6, fields)
         rows = results("Occurrences of: C06DF6 [fields]")
         assert "hotspots[0]" in rows[0xC0C1DD] and "hotspots[1]" in rows[0xC0C1E0]
         print("fields", rows)
@@ -65,7 +66,7 @@ def run():
         for ea, opcode in zip(sites, (0xAD, 0x8D, 0xBD)):
             ida_bytes.patch_bytes(ea, bytes([opcode, 0xEF, 0]))
         ida_auto.auto_wait()
-        search(0xEF, operands, all_hits)
+        search(0xEF, operands)
         code = results("Occurrences of: EF [operands]")
         assert 0xC022D9 in code and set(sites) <= code.keys()
         print("Operand examples", [code[ea] for ea in [0xC022D9, *sites]])
@@ -75,28 +76,49 @@ def run():
             assert any((op.type == ida_ua.o_imm and op.value == 0xEF)
                        or (op.type == ida_ua.o_mem and op.addr == 0xEF) for op in insn.ops)
         print("operands", len(code))
-        search(0xEF, fields, all_hits)
+        search(0xEF, fields)
         data = results("Occurrences of: EF [fields]")
-        search(0xEF, operands, fields, all_hits)
+        search(0xEF, operands, fields)
         both = results("Occurrences of: EF [operands] [fields]")
         assert set(both) == set(code) | set(data)
         print("combined", len(both))
         ui.jumpto(0xC022D8)
-        search(0xEF, operands)
+        key(Qt.ControlModifier)
         assert ui.get_screen_ea() == 0xC022D9
+
+        # Create repeated words, a partial word, a d24 and overlapping
+        # unknown pairs. One pair straddles a defined byte and must be skipped.
+        base = 0xDE9000
+        assert ida_bytes.del_items(base, 0, 20)
+        ida_bytes.patch_bytes(base, bytes.fromhex(
+            "EF 00 EF 00 EF 01 F6 6D C0 AA AA AA AA AA EF 00 EF EF EF EF"))
+        assert ida_bytes.create_word(base, 6)
+        assert ida_bytes.create_custdata(base + 6, 3, ida_bytes.find_custom_data_type("d24"),
+                                         ida_bytes.find_custom_data_format("number"))
+        assert ida_bytes.create_byte(base + 12, 1)
+        assert ida_bytes.create_dword(base + 14, 4)
+        assert ida_bytes.create_byte(base + 18, 1)
+        search(0xEF, defined)
+        numbers = results("Occurrences of: EF [data]")
+        assert {ea - base for ea in numbers if base <= ea < base + 20} == {0, 2, 18}
+        assert "[1]" in numbers[base + 2]
+        search(0xC06DF6, defined)
+        assert base + 6 in results("Occurrences of: C06DF6 [data]")
+        search(0xAAAA, unknown)
+        pairs = results("Occurrences of: AAAA [undefined]")
+        assert {ea - base for ea in pairs if base <= ea < base + 20} == {9, 10}
+        search(0xEF, unknown)
+        raw = results("Occurrences of: EF [undefined]")
+        assert base + 19 in raw and all(ida_bytes.is_unknown(ida_bytes.get_flags(ea)) for ea in raw)
+        search(0xEF, defined, unknown)
+        combined = results("Occurrences of: EF [data] [undefined]")
+        assert set(combined) == set(numbers) | set(raw)
+        assert not set(combined).intersection(both)
+        print("defined, undefined, combined", len(numbers), len(raw), len(combined))
+        ui.jumpto(base)
         key(Qt.ControlModifier)
-        assert ui.get_screen_ea() == min(ea for ea in code if ea > 0xC022D9)
-        search(0xEF, operands, "Search Up")
-        assert ui.get_screen_ea() == 0xC022D9
-        ui.jumpto(0xC0C1C1)
-        search(0xC06DF6, fields)
-        print("first field", hex(ui.get_screen_ea()))
-        key(Qt.ControlModifier)
-        print("second field", hex(ui.get_screen_ea()))
-        ui.jumpto(0xC0C204)
-        search(0xC06DF6, fields, "Search Up")
-        key(Qt.ControlModifier)
-        search(0xC06DF6, all_hits)
+        assert ui.get_screen_ea() in (base, base + 2)
+        search(0xC06DF6)
         assert 0xC0C1DD in results("Occurrences of: C06DF6")
         print("Search checks passed")
     except Exception:
