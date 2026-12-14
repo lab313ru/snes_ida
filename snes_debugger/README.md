@@ -84,6 +84,12 @@ Double-click a row to jump to the instruction. Use the standard chooser filter t
 The table combines observations from all runs saved in this database, with one row per
 mapped instruction address. It refreshes at debugger stops and on normal exit.
 
+![Execution records showing the IDA address, SNES bus PC, status bits and data bank](../docs/screenshots/executed-instructions.png)
+
+For example, the first row maps bus PC `$80DF9C` to `$C0DF9C` in IDA. Double-click it to
+inspect the branch. The [direct-page example](../README.md#compare-inferred-and-executed-code)
+explains how a nearby instruction can have a resolved operand without its own execution record.
+
 The status bits are shown before execution in N V M X D I Z C order. E is emulation mode.
 The D bit is decimal mode. The **Direct** column is the 16-bit direct page register.
 An asterisk means the bit or register varied. A question mark means no sample is available.

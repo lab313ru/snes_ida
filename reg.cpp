@@ -5,6 +5,7 @@
 #include <search.hpp>
 #include <idd.hpp>
 #include <algorithm>
+#include <map>
 
 static int make_bank_icon(const char* color, const char* drawing) {
   if (!is_idaq()) return -1;
@@ -683,6 +684,118 @@ static ushort imm_opts = 0; // 1: search up, 2: find all occurrences
 static bool imm_valid = false;
 static ea_t imm_last = BADADDR; // the last match: the next search continues from it when the cursor is still there
 
+static constexpr ushort IMM_OPERANDS = 4;
+static constexpr ushort IMM_FIELDS = 8;
+static constexpr ushort IMM_FILTERS = IMM_OPERANDS | IMM_FIELDS;
+
+// Offsets in data items are byte addresses. Match complete, initialized
+// fields only, including elements in nested arrays, never padding.
+struct field_search_t {
+  uval_t value;
+  ea_t canonical;
+  std::map<ea_t, qstring> hits;
+  qstring path;
+  bool cancelled = false;
+
+  explicit field_search_t(uval_t v)
+    : value(v), canonical(v <= 0xFFFFFF ? data24_target(uint32_t(v)) : BADADDR) {}
+
+  void visit(const tinfo_t& type, ea_t ea, size_t size, unsigned depth) {
+    if (depth > 64 || size == 0 || cancelled) return;
+    if (type.is_array()) {
+      elements(type.get_array_element(), ea, size, true, depth);
+    } else if (type.is_udt()) {
+      udt_type_data_t fields;
+      if (!type.get_udt_details(&fields)) return;
+      for (const udm_t& field : fields) {
+        if (field.is_gap() || field.is_bitfield() || (field.offset | field.size) % 8 != 0) continue;
+        const size_t offset = field.offset / 8;
+        if (offset >= size || field.size / 8 > size - offset) continue;
+        const size_t mark = path.length();
+        path.cat_sprnt(".%s", field.name.c_str());
+        visit(field.type, ea + offset, field.size / 8, depth + 1);
+        path.resize(mark);
+      }
+    } else if (size <= sizeof(uval_t) && (type.is_integral() || type.is_enum()
+               || type.is_bool() || type.is_ptr() || (size == 3 && type.is_tbyte()))) {
+      uval_t raw = 0;
+      for (size_t i = 0; i < size; ++i) {
+        if (!is_loaded(ea + i)) return;
+        raw |= uval_t(get_byte(ea + i)) << (8 * i);
+      }
+      if (raw != value && !(size == 3 && canonical != BADADDR && (raw & 0xFFFF) == (value & 0xFFFF)
+          && data24_target(uint32_t(raw)) == canonical)) return;
+      qstring text(path);
+      text.cat_sprnt(" = $%llX", (unsigned long long)raw);
+      hits.emplace(ea, text);
+    }
+  }
+
+  void elements(const tinfo_t& element, ea_t ea, size_t size, bool indexed, unsigned depth) {
+    const size_t stride = element.get_size();
+    if (stride == 0 || stride > size) return;
+    const size_t count = size / stride;
+    for (size_t i = 0; i < count && !cancelled; ++i) {
+      if (i && i % 1024 == 0 && user_cancelled()) { cancelled = true; break; }
+      const size_t mark = path.length();
+      if (indexed || count > 1) path.cat_sprnt("[%u]", unsigned(i));
+      visit(element, ea + i * stride, stride, depth + 1);
+      path.resize(mark);
+    }
+  }
+};
+
+// Both Find All and repeat search use the same decoded item boundaries.
+static ea_t find_filtered_imm(uval_t value, ea_t cursor, bool up, eavec_t* all,
+                              std::map<ea_t, qstring>* descriptions) {
+  const ea_t low = inf_get_min_ea(), high = inf_get_max_ea();
+  field_search_t fields(value);
+  ea_t head = all ? low : get_item_head(cursor);
+  size_t steps = 0;
+  while (head != BADADDR && head >= low && head < high) {
+    if ((steps++ % 512 == 0 && user_cancelled()) || fields.cancelled) break;
+    const flags64_t flags = get_flags(head);
+    if ((imm_opts & IMM_OPERANDS) && is_code(flags) && (all || (up ? head < cursor : head > cursor))) {
+      insn_t insn;
+      if (decode_insn(&insn, head) > 0) {
+        for (const op_t& op : insn.ops) {
+          if (op.type == o_void) break;
+          // Match the encoded address before bank, direct-page or index adjustments.
+          if (op.type == o_imm ? op.value != value : (op.type != o_mem || op.addr != value)) continue;
+          if (!all) return head;
+          all->push_back(head);
+          break;
+        }
+      }
+    } else if ((imm_opts & IMM_FIELDS) && is_struct(flags)) {
+      opinfo_t oi;
+      tinfo_t type;
+      if ((get_opinfo(&oi, head, 0, flags) && type.get_type_by_tid(oi.tid)) || get_tinfo(&type, head)) {
+        fields.hits.clear();
+        fields.path.clear();
+        if (!type.get_type_name(&fields.path)) fields.path = "struct";
+        fields.elements(type, head, get_item_size(head), false, 0);
+        if (all) {
+          for (auto& hit : fields.hits) {
+            all->push_back(hit.first);
+            descriptions->emplace(hit.first, std::move(hit.second));
+          }
+        } else {
+          auto it = up ? fields.hits.lower_bound(cursor) : fields.hits.upper_bound(cursor);
+          if (up && it != fields.hits.begin()) --it;
+          if (it != fields.hits.end() && (!up || it->first < cursor)) {
+            // Collapsed structures share one listing line for all fields.
+            msg("%a: %s\n", it->first, it->second.c_str());
+            return it->first;
+          }
+        }
+      }
+    }
+    head = up ? prev_head(head, low) : next_head(head, high);
+  }
+  return BADADDR;
+}
+
 // the 3-byte patterns of the value: the value itself and its mirrors
 static void imm_patterns(compiled_binpat_vec_t* pats, uval_t value) {
   if (value > 0xFFFFFF) {
@@ -745,11 +858,14 @@ static ea_t find_imm_next(ea_t ea, bool up, uval_t value) {
   return up ? qmax(ida, bytes) : qmin(ida, bytes);
 }
 
-static const int imm_widths[] = { CHCOL_HEX | 10, 48 };
-static const char* const imm_header[] = { "Address", "Instruction" };
+static const int imm_widths[] = { CHCOL_HEX | 10, 60 };
+static const char* const imm_header[] = { "Address", "Instruction or data" };
 
 struct imm_chooser_t : public chooser_t {
   eavec_t list;
+  const uval_t search_value = imm_value;
+  const ushort search_opts = imm_opts;
+  std::map<ea_t, qstring> descriptions;
   qstring title_str; // chooser_t keeps only the pointer
 
   imm_chooser_t(const qstring& title_) : chooser_t(0, qnumber(imm_widths), imm_widths, imm_header), title_str(title_) {
@@ -763,11 +879,18 @@ struct imm_chooser_t : public chooser_t {
   virtual size_t idaapi get_count() const override { return list.size(); }
   virtual void idaapi get_row(qstrvec_t* cols, int*, chooser_item_attrs_t*, size_t n) const override {
     (*cols)[0].sprnt("%a", list[n]);
-    generate_disasm_line(&(*cols)[1], list[n], GENDSM_REMOVE_TAGS);
+    const auto it = descriptions.find(list[n]);
+    if (it != descriptions.end()) (*cols)[1] = it->second;
+    else generate_disasm_line(&(*cols)[1], list[n], GENDSM_REMOVE_TAGS);
   }
   virtual cbret_t idaapi enter(size_t n) override {
     if (n < list.size()) {
-      jumpto(list[n]);
+      imm_last = list[n];
+      imm_value = search_value;
+      imm_opts = search_opts;
+      const auto it = descriptions.find(imm_last);
+      if (it != descriptions.end()) msg("%a: %s\n", imm_last, it->second.c_str());
+      jumpto(imm_last);
     }
     return cbret_t();
   }
@@ -779,21 +902,27 @@ struct imm_chooser_t : public chooser_t {
 static void find_imm_all(uval_t value) {
   qstring title;
   title.sprnt("Occurrences of: %a", value);
+  if (imm_opts & IMM_OPERANDS) title.append(" [operands]");
+  if (imm_opts & IMM_FIELDS) title.append(" [fields]");
   imm_chooser_t* ch = new imm_chooser_t(title);
 
   show_wait_box("Searching for the immediate value...");
-  ea_t found = find_imm(inf_get_min_ea(), SEARCH_DOWN | SEARCH_NOSHOW, value);
-  while (found != BADADDR && !user_cancelled()) {
-    ch->list.push_back(found);
-    found = find_imm(found, SEARCH_DOWN | SEARCH_NEXT | SEARCH_NOSHOW, value);
-  }
-  compiled_binpat_vec_t pats;
-  imm_patterns(&pats, value);
-  if (!pats.empty()) {
-    found = bin_search(inf_get_min_ea(), inf_get_max_ea(), pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
+  if (imm_opts & IMM_FILTERS) {
+    find_filtered_imm(value, BADADDR, false, &ch->list, &ch->descriptions);
+  } else {
+    ea_t found = find_imm(inf_get_min_ea(), SEARCH_DOWN | SEARCH_NOSHOW, value);
     while (found != BADADDR && !user_cancelled()) {
-      ch->list.push_back(imm_report_ea(found));
-      found = bin_search(found + 1, inf_get_max_ea(), pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
+      ch->list.push_back(found);
+      found = find_imm(found, SEARCH_DOWN | SEARCH_NEXT | SEARCH_NOSHOW, value);
+    }
+    compiled_binpat_vec_t pats;
+    imm_patterns(&pats, value);
+    if (!pats.empty()) {
+      found = bin_search(inf_get_min_ea(), inf_get_max_ea(), pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
+      while (found != BADADDR && !user_cancelled()) {
+        ch->list.push_back(imm_report_ea(found));
+        found = bin_search(found + 1, inf_get_max_ea(), pats, BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW);
+      }
     }
   }
   hide_wait_box();
@@ -816,7 +945,9 @@ static void find_imm_from_screen() {
     ea = imm_last;
   }
   show_wait_box("Searching for the immediate value...");
-  ea_t found = find_imm_next(ea, up, imm_value);
+  ea_t found = (imm_opts & IMM_FILTERS)
+    ? find_filtered_imm(imm_value, ea, up, nullptr, nullptr)
+    : find_imm_next(ea, up, imm_value);
   hide_wait_box();
   if (found == BADADDR) {
     msg("Search failed: immediate value %a not found\n", imm_value);
@@ -842,7 +973,12 @@ bool search_immediate_action(const char* name) {
       "\n"
       "<~V~alue to search:N::32::>\n"
       "<Search ~U~p:C>\n"
-      "<~F~ind all occurrences:C>>\n";
+      "<~F~ind all occurrences:C>\n"
+      "<#Match immediate values and memory addresses, including indexed operands.#Instruction ~o~perands:C>\n"
+      "<#Match whole numeric fields, including nested structures and arrays.#~S~tructure fields:C>>\n"
+      "\n"
+      "Select either or both sources to restrict the search.\n"
+      "Leave both unchecked to include data and raw byte matches.\n";
     uval_t value = imm_value;
     ushort opts = imm_opts;
     if (ask_form(form, &value, &opts) <= 0) {

@@ -1,11 +1,24 @@
 # snes_ida
-The SNES ROM loader and 65C816 processor module let you analyze cartridges in IDA Pro and export assembly for Asar.
 
-The [MesenCE SNES debugger for IDA 9.5](snes_debugger/README.md) adds live CPU debugging on Windows and Linux x86-64. Open the SNES hardware viewers directly in Mesen.
+Load SNES cartridges into IDA Pro, trace 65C816 code in MesenCE, and export an assembly listing for Asar.
 
-The [snes-mcp server](snes_mcp/README.md) exposes all of this (loader, processor module, debugger, tiles viewer) as MCP tools for AI agents, alongside the official [ida-mcp](https://github.com/HexRaysSA/ida-mcp): cartridge info and bank mirrors, DB/D/PB and M/X register analysis, d24 values, immediate search, headless tile rendering and the live MesenCE debugger.
+[Installation](#installation) · [Debugger setup](snes_debugger/README.md) · [MCP tools](snes_mcp/README.md) · [Offset shortcuts](#hotkeys-for-offsets)
 
-# Installation
+## Examples
+
+These screenshots come from a Clock Tower (J) HiROM database in IDA 9.5. Addresses, names and execution history depend on the cartridge and your analysis.
+
+| Task | Where to start |
+| --- | --- |
+| [Resolve a pointer split across two instructions](#choose-a-pointer-bank) | `Ctrl+O` on the word operand |
+| [Turn a dispatch table into an array](#group-function-pointers) | `*` on the selected words |
+| [Follow a callback inside a structure](#word-offsets-in-structures) | `O` on the member in Local Types |
+| [Keep a mirrored pointer intact in Asar](#24-bit-values-in-data) | `D` for the data width, then `O` for the offset |
+| [Find a constant or a field by value](#search-by-value) | `Alt+I` to search, `Ctrl+I` to repeat |
+| [Check a direct-page reference against a trace](#compare-inferred-and-executed-code) | `Shift+X` and **SNES executed instructions** |
+| [Inspect graphics in the ROM](#inspect-graphics) | `Shift+D` on the first tile |
+
+## Installation
 
 The current Windows build uses IDA Pro 9.5 and its SDK. Use the matching SDK for your installation.
 
@@ -27,7 +40,57 @@ This installs the processor, loader, tile viewer and the `snes_bank_menu.py` plu
 The tile viewer uses the SDK's Qt headers in `$IDA_SDK/build/qt-install` and the Qt libraries from
 `$(IDA_SDK)\lib\x64_win_qt` on Windows or the IDA installation on Linux.
 
-# References to data (DB / D)
+## Choose a pointer bank
+
+At `$C02358`, `LDA.W #ROM_BANK_EF` supplies the bank. The next instruction at `$C0235B` loads
+`#$DAEB` into Y. Together they point to `$EFDAEB`. Using the current code bank here would lead to `$C0DAEB`.
+
+1. Put the cursor on the `LDY.W` operand and press `Ctrl+O`.
+2. Select **BANKEF**. Check the **Target** column before pressing Enter.
+
+![The bank chooser previews $EFDAEB and the structure name on the BANKEF row](docs/screenshots/choose-bank.png)
+
+IDA now displays `#stru_EFDAEB`. Follow the reference to inspect the structure.
+
+![The two instructions load ROM_BANK_EF and the address of stru_EFDAEB](docs/screenshots/banked-operand.png)
+
+Asar emits the low 16 bits for `LDY.W #stru_EFDAEB`. If you move the structure across banks,
+update the separate bank load too. In Asar, `LDA.W #bank(stru_EFDAEB)` derives it from the label.
+
+## Group function pointers
+
+The table at `$C01838` contains eight two-byte pointers in bank `$C0`. Define the first entry as
+a word and apply the current-bank offset with `O`. Select the 16 bytes through `$C01847` and press `*`.
+
+Set **Array size** to **8** and **Items on a line** to **4**. Leave **Create as array** checked.
+
+![IDA Convert to array dialog with two-byte elements, eight entries and four items per line](docs/screenshots/array-options.png)
+
+The two `dw` lines belong to one array. Each function has a data reference from `$C01838`.
+Changing the items per line affects the layout and preserves the 16 bytes.
+
+![Eight named function pointers in two rows of four at C01838](docs/screenshots/pointer-array.png)
+
+## Compare inferred and executed code
+
+Why does `LDY.B` at `$C0DF9E` reference `word_7E00EA`? The encoded operand is `$EA`.
+With the direct page at `$0000`, the CPU accesses `$00:00EA`, a mirror of WRAM at `$7E:00EA`.
+
+![IDA resolves the direct-page operand at C0DF9E to word_7E00EA](docs/screenshots/direct-page-listing.png)
+
+Press `Shift+X` on this instruction. The dialog says **inferred from Mesen control flow**.
+Choose **Cancel** to inspect the evidence without setting a manual override.
+
+![Register dialog showing D equal to 0000 inferred from Mesen control flow](docs/screenshots/direct-page.png)
+
+With the [MesenCE debugger](snes_debugger/README.md#start-a-debug-session) selected, open
+**View → Open subviews → SNES executed instructions**. In this capture the rows go from
+`$C0DF9C` to `$C0DFA0`. There is no recorded execution of `$C0DF9E` in this database.
+The **Direct** column shows D. The D in **NVMXDIZC** is the decimal-mode flag.
+
+![Recorded CPU instructions with IDA addresses, mirrored bus PCs, flags and bank registers](docs/screenshots/executed-instructions.png)
+
+## References to data (DB / D)
 
 Operands are turned into references automatically only when the accessed address is certain:
 
@@ -74,7 +137,13 @@ unresolved cycles interrupt propagation. Instructions that change a register end
 Manual settings take precedence. Inferred values are separate from execution records and are
 recomputed during analysis. See [SNES executed instructions](snes_debugger/README.md#executed-instructions).
 
-# Graphics (Shift+D)
+## Inspect graphics
+
+Jump to `$C9C000`, press `Shift+D`, choose **4bpp (BG / OBJ)** and set **Zoom** to **4x**.
+Leave **Palette** empty to inspect the shapes in grayscale. Resize the panel to 16 tiles across
+to reproduce this arrangement. Double-click a tile to jump to its bytes.
+
+![The SNES tiles panel shows scissor shapes at C9C000 in grayscale 4bpp](docs/screenshots/tiles-4bpp.png)
 
 `Shift+D` in the disassembly or hex view (also in their context menu) opens the "SNES tiles" panel: the bytes from
 the cursor to the end of its segment (at most 64 KB) shown as 8x8 tiles. The panel follows the cursor.
@@ -88,7 +157,13 @@ the cursor to the end of its segment (at most 64 KB) shown as 8x8 tiles. The pan
 
 The settings are stored in the database. The plugin needs Qt, so it isn't loaded by idat / idalib.
 
-# Word offsets in structures
+## Word offsets in structures
+
+The IRQ table at `$C0360D` embeds an entry with a 16-bit `callback` field. The stored word
+`$3612` resolves to `sub_C03612`. The **DATA XREF** at the function points back to the start
+of the outer table.
+
+![Nested IRQ callback and the incoming reference from stru_C0360D at sub_C03612](docs/screenshots/irq-callback.png)
 
 In Local Types, select a 16-bit integer member in the structure layout and press `O`
 (**Change bank to current**). IDA shows `__offset(SNES_BANK16|NOBASE|AUTO)` on the field.
@@ -102,7 +177,13 @@ WRAM (`Shift+O`), ZERO (`Ctrl+Shift+O`), selected segment (`Ctrl+O`) and custom 
 `$C20010` and a word of `$0400` produce a reference to `$C20410`.
 The same submenu offers **Toggle 24-bit offset** on a `data24_t` field.
 
-# 24-bit values in data
+## 24-bit values in data
+
+At `$C0831D`, the three bytes `20 83 80` encode `$808320`. IDA names the same ROM location
+`stru_C08320`. The expression `stru_C08320-$400000` preserves the stored bank byte `$80`
+when exported as `dl` for Asar. Removing that subtraction would change the last byte to `$C0`.
+
+![IDA shows the d24 mirror correction and the referenced structure at C08320](docs/screenshots/mirrored-pointer.png)
 
 `D` cycles through byte -> word -> 24-bit value (the module sets the data carousel to byte, word and tbyte when it is
 still at IDA's default, and turns every 3-byte tbyte created as data into `d24`). `3` on a byte creates one too,
@@ -129,26 +210,49 @@ its instances (`s1 <unk_7E0210>`, with references). In Local Types it reads `dat
 which can also be written directly. (`data24_t` is `typedef _TBYTE`: `_TBYTE` is 3 bytes for this processor, and IDA
 has no other 3-byte scalar type a field could be based on.)
 
-# Searching for an immediate value
+## Search by value
 
-`Alt+I` / `Ctrl+I` (search for an immediate value, next occurrence) are replaced by the module: IDA's own search
-compares only instruction operands and standard data items (byte, word, dword, qword), so a pointer stored in 3 bytes
-is never found. The module's search merges IDA's results with every 3 bytes that form the value (little endian),
-whatever is defined there: `d24`, bytes of a table, unexplored bytes, the operand of an instruction (reported as
-the instruction). Mirrors are searched too: looking for `$008327` also finds `27 83 80` when `$80:8327` is the same
-memory. The dialog has "Search Up" and "Find all occurrences" (a list of the matches); `Ctrl+I` repeats the last search
-from the cursor.
+Press `Alt+I` and choose **Find all occurrences** for a results list. Double-click a row to jump to it.
+`Ctrl+I` repeats the search from the cursor. **Search Up** reverses the direction.
 
-Being a byte search, it also finds random matches in graphics, text and other data.
+### Find an operand even after naming it
 
-# Creating code after undefining it
+Enter `0xEF` and check **Instruction operands**. This searches the encoded value of immediate
+and memory operands, including indexed addresses. It skips branch targets and standalone data.
+
+![Alt+I dialog with 0xEF, Find all occurrences and Instruction operands selected](docs/screenshots/operand-search.png)
+
+The result at `$C022D9` is displayed as `LDA.W #ROM_BANK_EF`. The operand still encodes `$00EF`.
+The same search also matches `LDA.W $00EF`, `STA.W $00EF` and `LDA.W $00EF,X` wherever they occur.
+
+![Search results showing multiple named loads of ROM_BANK_EF](docs/screenshots/operand-results.png)
+
+### Find repeated pointers in a room descriptor
+
+Enter `0xC06DF6` and check **Structure fields**. This checks complete initialized integer, enum,
+pointer and `data24_t` fields in applied structures, including nested structures and arrays.
+It skips padding, bitfields and partial matches inside larger values. Three-byte fields include SNES mirrors.
+
+![Alt+I dialog with the target C06DF6 and Structure fields selected](docs/screenshots/field-search.png)
+
+Two elements of `hotspots[3]` point to the same address. The results list shows their individual
+addresses and indexes even when IDA collapses the entire room into one line. When stepping with
+`Ctrl+I`, look in the Output window for the exact field path.
+
+![hotspots index 0 at C0C1DD and index 1 at C0C1E0 both contain C06DF6](docs/screenshots/field-results.png)
+
+Check **both** filters to combine instruction and field matches. Leave **both unchecked** for
+IDA's standard search plus raw three-byte matches and mirrors. This can find untyped pointer
+tables, but it can also match unrelated bytes in graphics or text.
+
+## Creating code after undefining it
 
 `U` on code makes IDA mark the address as "not code", and the auto-analysis never creates code there again: `C` on
 code before such an address used to stop right at it, while `P` (a function) went on. `C` now follows the code it
 creates through such addresses (fall-through and relative branches) and clears the mark there. The auto-analysis
 itself still respects it.
 
-# M/X flags: automatic correction
+## M/X flags: automatic correction
 
 When BRK / COP / WDM are marked as unused in the processor options and the code flow runs into one of them, a previous
 immediate operand that depends on M or X was decoded with the wrong size (e.g. with M=0 `A9 01 8D 00 43` is
@@ -161,7 +265,7 @@ as a manual one (`Shift+X` changes it back) and the Output window tells what was
 
     8251: the code flow reached $00 at 8263, which the ROM doesn't use: M=1 (a8) set at 8251 (Shift+X to change)
 
-# Hotkeys for offsets
+## Hotkeys for offsets
 
 | Hotkey | Description |
 | - | - |
