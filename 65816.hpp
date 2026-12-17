@@ -722,6 +722,7 @@ struct switch_bitmode_action_t : public action_handler_t {
 			can_change_mode |= can_change_idx_mode(start) ? 2 : 0;
 
 			if (can_change_mode != 0) {
+				ea_t old_end = get_item_end(start);
 				uint8_t flags = ea_get_flags(start);
 				if (can_change_mode & 1) {
 					flags ^= m65816_flags::MemoryMode8;
@@ -731,6 +732,13 @@ struct switch_bitmode_action_t : public action_handler_t {
 				}
 				ea_set_flags(start, flags);
 				ea_set_manual_bitmode(start, true);
+				redecode_flow_from(start);
+				// Shrinking frees the bytes after it: they start the next instruction.
+				// Without this the freed byte stays undefined and the following head
+				// (e.g. the BNE after a CMP) keeps covering it.
+				ea_t new_end = get_item_end(start);
+				if (new_end != BADADDR && new_end < old_end)
+					auto_make_code(new_end);
 				return 1;
 			}
 		}

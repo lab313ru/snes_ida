@@ -84,12 +84,12 @@
  	idaPending.resize(idaPending.size() - count);
  	return count;
  }
-@@ -291,7 +317,7 @@
+@@ -287,7 +313,7 @@
  	}
  
  	if(type == MemoryOperationType::ExecOpCode) {
 -		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS);
 +		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR);
- 		_cdlExt->ProcessOpCodeFetch();
  		if(_traceLogger->IsEnabled()) {
  			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);
+ 			_traceLogger->Log(state, disInfo, operation, addressInfo);

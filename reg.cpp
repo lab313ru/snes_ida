@@ -34,16 +34,31 @@ static bool has_bank_menu_operand(const insn_t& insn) {
   return insn.Op1.type == o_mem && (mode == M::Absd || mode == M::Abx || mode == M::Aby);
 }
 
+// An offset can only target a ROM bank, WRAM or the zero page. The loader names
+// those segments BANKxx, WRAMxx and ZERO; other segments (SRAM, registers) are
+// not valid offset bases and stay out of the chooser.
+static bool is_offset_bank_name(const qstring& name) {
+  return name == "ZERO" || name.find("WRAM") == 0 || name.find(BANK_PREFIX) == 0;
+}
+
 struct operand_segment_chooser_t final : chooser_t {
   ea_t value;
+  qvector<int> seg_nums; // row -> segment number, filtered to offset bank regions
   static const int widths[2];
   static const char* const headers[2];
   explicit operand_segment_chooser_t(ea_t v)
-    : chooser_t(CH_MODAL | CH_KEEP, 2, widths, headers, "Select offset bank"), value(v) {}
-  size_t idaapi get_count() const override { return get_segm_qty(); }
+    : chooser_t(CH_MODAL | CH_KEEP, 2, widths, headers, "Select offset bank"), value(v) {
+    for (int i = 0; i < get_segm_qty(); ++i) {
+      segment_info_t seg;
+      if (get_segment_info_by_num(&seg, i, GSI_NAME) && is_offset_bank_name(seg.get_name()))
+        seg_nums.push_back(i);
+    }
+  }
+  size_t idaapi get_count() const override { return seg_nums.size(); }
   void idaapi get_row(qstrvec_t* cols, int*, chooser_item_attrs_t*, size_t n) const override {
+    if (n >= seg_nums.size()) return;
     segment_info_t seg;
-    if (get_segment_info_by_num(&seg, int(n), GSI_NAME)) {
+    if (get_segment_info_by_num(&seg, seg_nums[n], GSI_NAME)) {
       (*cols)[0] = seg.get_name();
       if (value == BADADDR) (*cols)[1].sprnt("Base $%06llX", (unsigned long long)seg.start_ea);
       else (*cols)[1] = bank_target_text(seg.start_ea, value);
@@ -53,13 +68,49 @@ struct operand_segment_chooser_t final : chooser_t {
 const int operand_segment_chooser_t::widths[] = {18, 38};
 const char* const operand_segment_chooser_t::headers[] = {"Segment", "Target"};
 
+// The segment picked the last time this dialog was confirmed. It lives in the
+// $ 65816 processor node so it survives across sessions, and is the default
+// selection the next time the dialog opens. Index -1 is the processor-wide slot
+// (idpflags uses it with tag 'A'); tag 'B' keeps this value separate.
+static constexpr nodeidx_t last_bank_idx = -1;
+static constexpr uchar last_bank_tag = 'B';
+
+static ea_t load_last_used_bank() {
+  netnode node(snes_processor_node);
+  ea_t bank = BADADDR;
+  if (node.supval(last_bank_idx, &bank, sizeof(bank), last_bank_tag) == sizeof(bank))
+    return bank;
+  return BADADDR;
+}
+
+static void save_last_used_bank(ea_t bank) {
+  netnode node(snes_processor_node, 0, true);
+  node.supset(last_bank_idx, &bank, sizeof(bank), last_bank_tag);
+}
+
 // The stock segment dialog can retain the original selection on Ctrl+End
 // and return that row on Enter. An offset has exactly one base.
 ea_t choose_offset_bank(ea_t value, ea_t initial) {
   operand_segment_chooser_t chooser(value);
-  const int row = initial == BADADDR ? 0 : get_segm_num(initial);
-  const ssize_t index = chooser.choose(row < 0 ? 0 : row);
-  return index < 0 ? BADADDR : get_segment_ea_by_num(int(index));
+  auto find_row = [&chooser](ea_t base) -> int {
+    if (base == BADADDR) return -1;
+    const int seg_num = get_segm_num(base);
+    if (seg_num < 0) return -1;
+    for (size_t i = 0; i < chooser.seg_nums.size(); ++i) {
+      if (chooser.seg_nums[i] == seg_num) return int(i);
+    }
+    return -1;
+  };
+  // Prefer the last used segment; fall back to the operand's current bank,
+  // then to the first row.
+  int row = find_row(load_last_used_bank());
+  if (row < 0) row = find_row(initial);
+  if (row < 0) row = 0;
+  const ssize_t index = chooser.choose(row);
+  if (index < 0 || size_t(index) >= chooser.seg_nums.size()) return BADADDR;
+  const ea_t chosen = get_segment_ea_by_num(chooser.seg_nums[size_t(index)]);
+  if (chosen != BADADDR) save_last_used_bank(chosen);
+  return chosen;
 }
 
 struct operand_bank_choice_t final : action_handler_t {

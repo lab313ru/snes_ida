@@ -123,13 +123,20 @@ class Backend final : public plugmod_t, public event_listener_t {
     bool width_view_dirty = false;
     // Keep executed starts independently of immediate width, including fixed-width opcodes.
     static constexpr char starts_tag = 'E';
-    void record_start(ea_t ea) {
+    // Opcode the emulator fetched at a newly executed start. A live patch (the
+    // scene workflow's spin NOPs) makes the CPU fall through bytes the database
+    // still decodes differently; the width table must not call those mismatches.
+    static constexpr char fetched_tag = 'F';
+    bool record_start(ea_t ea, unsigned opcode = 0) {
         netnode observations(width_node, 0, true);
         const auto key = ea2node(ea & ~ea_t(31));
         const nodeidx_t bit = nodeidx_t(1) << (ea & 31);
         const auto previous = observations.altval(key, starts_tag);
-        if (!(previous & bit) && observations.altset(key, previous | bit, starts_tag))
-            widths_changed = true;
+        if (previous & bit) return false;
+        if (!observations.altset(key, previous | bit, starts_tag)) return false;
+        widths_changed = true;
+        if (opcode) observations.altset_ea(ea, opcode, fetched_tag);
+        return true;
     }
 
     // One observation per mapped instruction. Keep both widths for mixed-mode code.
@@ -274,7 +281,27 @@ class Backend final : public plugmod_t, public event_listener_t {
         }
 
         uint32 revision = 0;
-        explicit WidthChooser(Backend &b) : chooser_t(CH_CAN_REFRESH, qnumber(widths), widths, headers, width_title), backend(b) {}
+        explicit WidthChooser(Backend &b) : chooser_t(CH_CAN_REFRESH | CH_CAN_DEL, qnumber(widths), widths, headers, width_title), backend(b) {}
+
+        // Delete clears the persisted records behind a row so a false positive
+        // (e.g. a live-patched spin NOP) stops coming back on every trace.
+        cbret_t idaapi del(size_t n) override {
+            if (n >= rows.size()) return cbret_t();
+            const Row row = rows[n];
+            netnode observations(width_node, 0, true);
+            if (row.ea != row.pc) {
+                observations.altdel_ea(row.pc);
+                observations.altdel_ea(row.pc, fetched_tag);
+                const auto key = ea2node(row.pc & ~ea_t(31));
+                const auto bit = nodeidx_t(1) << (row.pc & 31);
+                const auto bits = observations.altval(key, starts_tag);
+                if (bits & bit) observations.altset(key, bits & ~bit, starts_tag);
+            } else {
+                observations.altdel_ea(row.ea);
+            }
+            backend.width_view_dirty = true;
+            return cbret_t(ssize_t(n), ALL_CHANGED);
+        }
 
         static int idaapi poll(void *data) {
             auto *chooser = static_cast<WidthChooser *>(::get_chooser_obj(width_title));
@@ -332,8 +359,15 @@ class Backend final : public plugmod_t, public event_listener_t {
             }
             for (auto key = observations.altfirst(starts_tag); key != BADNODE; key = observations.altnext(key, starts_tag)) {
                 auto bits = observations.altval(key, starts_tag);
-                for (ea_t ea = node2ea(key); bits; ++ea, bits >>= 1)
-                    if ((bits & 1) && is_tail(get_flags(ea))) add_overlap(ea);
+                for (ea_t ea = node2ea(key); bits; ++ea, bits >>= 1) {
+                    if (!(bits & 1) || !is_tail(get_flags(ea))) continue;
+                    // A live-patched head (the workflow's spin NOPs) falls into what
+                    // the database still decodes as a tail. The fetched opcode tells
+                    // patched execution apart from a genuine misaligned branch.
+                    const auto fetched = observations.altval_ea(ea, fetched_tag);
+                    if (fetched && uint8_t(fetched) != get_db_byte(ea)) continue;
+                    add_overlap(ea);
+                }
             }
             std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
                 return a.ea != b.ea ? a.ea < b.ea : a.pc < b.pc;
@@ -467,7 +501,7 @@ class Backend final : public plugmod_t, public event_listener_t {
                 record = old | (mixed << 41);
             }
             if (old != record && observations.altset_ea(ea, record, status_tag)) execution_dirty = true;
-            record_start(ea);
+            record_start(ea, unsigned(record >> 24));
             return;
         }
         if ((record >> 58) == (MESEN_REG_MARKER >> 58)) {
@@ -488,7 +522,7 @@ class Backend final : public plugmod_t, public event_listener_t {
             }
             return;
         }
-        record_start(ea);
+        record_start(ea, unsigned(record >> 24));
         if (is_unknown(get_flags(ea))) {
             // Decode newly discovered immediates before comparing their database length.
             if ((record >> 40) == 0 || !create_insn(ea)) auto_make_code(ea);
@@ -687,6 +721,11 @@ class Backend final : public plugmod_t, public event_listener_t {
             }
             pending = NO_EVENT;
             waiting = stepping = false;
+            // IDA keeps its own copy of the registers and memory and only re-reads
+            // them when its cache is invalidated. Without this a stop leaves the
+            // previous run's values in place, so set_reg_val() compares a stale
+            // PC/register against the new one and silently skips the write.
+            invalidate_dbg_state(DBGINV_REGS | DBGINV_MEMORY);
         }
         *result = GDE_ONE_EVENT;
     }
@@ -925,11 +964,37 @@ public:
             switch (code) {
             case D::ev_rexec: {
                 const std::string command = va_arg(va, const char *);
-                if (!link.is_open() || (command != "MOVIESTATUS" && command != "MOVIESTOP"
+                if (!link.is_open()) return -1;
+                // SETREGS NAME=VALUE [NAME=VALUE ...] writes several registers in one
+                // call. ida_dbg.set_reg_val() skips a write whose value equals IDA's
+                // own cached copy, and that cache can outlive the run that changed the
+                // emulator, so drivers that must guarantee the write use this instead.
+                if (command.compare(0, 8, "SETREGS ") == 0) {
+                    std::istringstream in(command.substr(8));
+                    std::string pair;
+                    int count = 0;
+                    while (in >> pair) {
+                        auto eq = pair.find('=');
+                        if (eq == std::string::npos || eq == 0 || eq + 1 == pair.size())
+                            throw std::runtime_error("Expected NAME=VALUE pairs");
+                        unsigned long long value = 0;
+                        const char *begin = pair.c_str() + eq + 1;
+                        const char *end = pair.c_str() + pair.size();
+                        auto parsed = std::from_chars(begin, end, value, 16);
+                        if (parsed.ec != std::errc{} || parsed.ptr != end)
+                            throw std::runtime_error("Invalid register value");
+                        std::ostringstream cmd;
+                        cmd << "SETREG " << pair.substr(0, eq) << " " << std::hex << value;
+                        link.request(cmd.str());
+                        ++count;
+                    }
+                    return count ? count : -1;
+                }
+                if (command != "MOVIESTATUS" && command != "MOVIESTOP"
                     && command != "POLLCLEAR" && command != "POLLSTATUS" && command != "WRITEVALUE"
                     && command.compare(0, 11, "SCREENSHOT ") != 0
                     && command.compare(0, 6, "POLLS ") != 0
-                    && command.compare(0, 6, "MOVIE ") != 0 && command.compare(0, 6, "INPUT ") != 0)) return -1;
+                    && command.compare(0, 6, "MOVIE ") != 0 && command.compare(0, 6, "INPUT ") != 0) return -1;
                 const auto reply = link.request(command);
                 // Zero is also the SDK's unhandled-event result.
                 if (reply == "playing") return 2;

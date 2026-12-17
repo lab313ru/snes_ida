@@ -1,16 +1,23 @@
 --- a/Core/Shared/MessageManager.cpp
 +++ b/Core/Shared/MessageManager.cpp
-@@ -52,6 +52,7 @@
+@@ -52,6 +52,8 @@
  	{ "MovieIncorrectConsole", u8"This movie was recorded on another console (%1) and can't be loaded." },
  	{ "MoviePlaying", u8"Playing movie: %1" },
  	{ "MovieRecordingTo", u8"Recording to: %1" },
++	{ "MovieReplaceFailed", u8"Could not replace the movie. Check the recording folder for the pending file." },
 +	{ "MovieStateMismatch", u8"Load a state saved on the current recording branch." },
  	{ "MovieSaved", u8"Movie saved to file: %1" },
  	{ "NetplayVersionMismatch", u8"Netplay client is not running the same version of Mesen and has been disconnected." },
  	{ "NetplayNotAllowed", u8"This action is not allowed while connected to a server." },
 --- a/Core/Shared/Movies/MovieManager.h
 +++ b/Core/Shared/Movies/MovieManager.h
-@@ -34,4 +34,5 @@
+@@ -29,9 +29,11 @@
+ public:
+ 	MovieManager(Emulator* emu);
+ 
++	bool ResumeRecording(const string& movie, const string& state);
+ 	void Record(RecordMovieOptions options);
+ 	void Play(VirtualFile file, bool silent = false);
  	void Stop();
  	bool Playing();
  	bool Recording();
@@ -19,7 +26,17 @@
 \ No newline at end of file
 --- a/Core/Shared/Movies/MovieRecorder.cpp
 +++ b/Core/Shared/Movies/MovieRecorder.cpp
-@@ -3,6 +3,7 @@
+@@ -1,8 +1,17 @@
+ #include "pch.h"
+ #include <deque>
++#include <filesystem>
++#include "SNES/SnesConsole.h"
++#include "SNES/SnesCpu.h"
++#include "SNES/Spc.h"
++#include <algorithm>
++#include "Utilities/ZipReader.h"
++#include "Shared/Movies/MovieManager.h"
++#include "Shared/EventType.h"
  #include "Utilities/HexUtilities.h"
  #include "Utilities/FolderUtilities.h"
  #include "Utilities/ZipWriter.h"
@@ -27,7 +44,7 @@
  #include "Utilities/VirtualFile.h"
  #include "Shared/MessageManager.h"
  #include "Shared/BaseControlManager.h"
-@@ -39,6 +40,7 @@
+@@ -39,6 +48,7 @@
  	_inputData = stringstream();
  	_saveStateData = stringstream();
  	_hasSaveState = false;
@@ -35,35 +52,256 @@
  
  	if(!_writer->Initialize(_filename)) {
  		MessageManager::DisplayMessage("Movies", "CouldNotWriteToFile", FolderUtilities::GetFilename(_filename, true));
-@@ -173,6 +175,51 @@
- 	return false;
- }
+@@ -141,7 +151,17 @@
+ 		GetGameSettings(out);
+ 		_writer->AddFile(out, "GameSettings.txt");
  
-+// SaveStateManager holds the emulator lock while sampling or restoring a checkpoint.
-+// Store a byte position because a controller poll can have variable-length text.
-+void MovieRecorder::SaveCheckpoint(const string& path, const string& hash)
-+{
-+	_checkpoints[path] = { hash, (size_t)_inputData.tellp() };
+-		if(!_author.empty() || !_description.empty()) {
++		if(!_checkpoints.empty()) {
++			stringstream index, rows;
++			for(auto& item : _checkpoints) rows << item.first << " " << item.second << '\n';
++			index << "v1 " << HistoryHash(out.str() + rows.str()) << '\n' << rows.str();
++			_writer->AddFile(index, "Checkpoints.txt");
++		}
++
++		if(!_movieInfo.empty()) {
++			stringstream movieInfo(_movieInfo);
++			_writer->AddFile(movieInfo, "MovieInfo.txt");
++		} else if(!_author.empty() || !_description.empty()) {
+ 			stringstream movieInfo;
+ 			WriteString(movieInfo, "Author", _author);
+ 			movieInfo << "Description\n"
+@@ -164,6 +184,19 @@
+ 		}
+ 
+ 		bool result = _writer->Save();
++		_writer.reset();
++		if(!_pendingMovie.empty()) {
++			// Publish only a finalized archive, and never replace a movie edited
++			// by another process during this recording.
++			std::error_code ec;
++			if(result && SHA1::GetHash(_filename) == _parentHash) {
++				std::filesystem::rename(std::filesystem::u8path(_pendingMovie), std::filesystem::u8path(_filename), ec);
++				result = !ec;
++			} else {
++				result = false;
++			}
++			if(!result) MessageManager::DisplayMessage("Movies", "MovieReplaceFailed");
++		}
+ 		if(result) {
+ 			MessageManager::DisplayMessage("Movies", "MovieSaved", FolderUtilities::GetFilename(_filename, true));
+ 		}
+@@ -171,6 +204,231 @@
+ 	}
+ 
+ 	return false;
 +}
 +
-+optional<size_t> MovieRecorder::FindCheckpoint(const string& path, istream& state)
-+{
-+	auto it = _checkpoints.find(path);
-+	if(it == _checkpoints.end()) {
-+		return std::nullopt;
-+	}
++// An optional ZIP entry makes matching saves instant. A normal MMO player
++// ignores it. No paths or extra copies of the input log are stored.
++static constexpr const char* CheckpointIndex = "Checkpoints.txt";
 +
-+	// A slot may have been replaced outside this recording.
++string MovieRecorder::HistoryHash(const string& settings)
++{
++	SHA1 hash;
++	hash.update(settings);
++	hash.update(_saveStateData.str());
++	hash.update(_inputData.str());
++	vector<string> keys;
++	for(auto& item : _batteryData) keys.push_back(item.first);
++	std::sort(keys.begin(), keys.end());
++	for(auto& key : keys) {
++		hash.update(key);
++		hash.update(SHA1::GetHash(_batteryData.at(key)));
++	}
++	return hash.final();
++}
++
++void MovieRecorder::SaveCheckpoint(const string& hash)
++{
++	_checkpoints[hash] = (size_t)_inputData.tellp();
++}
++
++optional<size_t> MovieRecorder::FindCheckpoint(istream& state)
++{
 +	string hash = SHA1::GetHash(state);
-+	if(state.bad() || hash != it->second.StateHash) {
++	auto it = _checkpoints.find(hash);
++	if(state.bad() || it == _checkpoints.end()) {
 +		return std::nullopt;
 +	}
 +	state.clear();
 +	state.seekg(0);
-+	if(!state) {
-+		return std::nullopt;
++	if(!state) return std::nullopt;
++	return it->second;
++}
++
++// Old SNES recordings lack a checkpoint index. Replay in a private console,
++// never in the user's debugger, and require matching serialized machine state.
++static optional<size_t> VerifySnesPrefix(Emulator* main, const string& movie, istream& state,
++	const string& inputs, stringstream& start)
++{
++	if(main->GetConsoleType() != ConsoleType::Snes || main->GetRomInfo().Format == RomFormat::Spc) return std::nullopt;
++	struct Probe {
++		Emulator Emu;
++		Probe() { Emu.Initialize(false); }
++		~Probe() { Emu.Stop(false, true, false); Emu.Release(); }
++	} probe;
++	Emulator& emu = probe.Emu;
++	emu.GetSettings()->SetFlag(EmulationFlags::MaximumSpeed);
++	emu.GetSettings()->GetPreferences().RewindBufferSize = 0;
++	auto& rom = main->GetRomInfo();
++	if(!emu.LoadRom(rom.RomFile, rom.PatchFile, false) || emu.GetConsoleType() != ConsoleType::Snes) return std::nullopt;
++	emu.GetBatteryManager()->Initialize("");
++	// Load the same controller configuration before decoding either state.
++	stringstream config;
++	Serializer save(0, true);
++	save.Stream(*main->GetSettings(), "", -1);
++	save.SaveTo(config);
++	Serializer load(0, false);
++	if(!load.LoadFrom(config)) return std::nullopt;
++	load.Stream(*emu.GetSettings(), "", -1);
++	auto console = emu.GetConsole();
++	auto controls = console->GetControlManager();
++	uint32_t origin = 0;
++	if(!start.str().empty()) {
++		if(!emu.GetSaveStateManager()->LoadState(start)) return std::nullopt;
++		origin = controls->GetPollCounter();
 +	}
-+	return it->second.InputBytes;
++
++	// Normalize lazy audio advancement and unpressed controller bits.
++	auto snapshot = [&]() {
++		static_cast<SnesConsole*>(console.get())->GetSpc()->Run();
++		for(auto& device : controls->GetControlDevices()) device->GetTextState();
++		stringstream data;
++		emu.Serialize(data, false, 0);
++		return data.str();
++	};
++	if(!emu.GetSaveStateManager()->LoadState(state)) return std::nullopt;
++	uint32_t target = controls->GetPollCounter();
++	uint64_t clock = console->GetMasterClock();
++	string expected = snapshot();
++	emu.GetMovieManager()->Play(VirtualFile(movie), true);
++	emu.GetBatteryManager()->Initialize("");
++	if(!emu.GetMovieManager()->Playing()) return std::nullopt;
++	console = emu.GetConsole();
++	controls = console->GetControlManager();
++	if(target < origin) return std::nullopt;
++	size_t pos = 0;
++	for(uint32_t i = origin; i < target; ++i) {
++		size_t end = inputs.find('\n', pos);
++		if(end == string::npos || inputs[pos] != '|') return std::nullopt;
++		pos = end + 1;
++	}
++	while(controls->GetPollCounter() < target - origin) {
++		auto before = controls->GetPollCounter();
++		console->RunFrame();
++		if(!emu.GetMovieManager()->Playing() || controls->GetPollCounter() <= before) return std::nullopt;
++	}
++	if(controls->GetPollCounter() != target - origin) return std::nullopt;
++	// Debugger saves can land partway through the frame.
++	while(console->GetMasterClock() < clock) {
++		uint64_t before = console->GetMasterClock();
++		static_cast<SnesConsole*>(console.get())->GetCpu()->Exec();
++		if(console->GetMasterClock() <= before || controls->GetPollCounter() != target - origin) return std::nullopt;
++	}
++	controls->SetPollCounter(target);
++	if(expected != snapshot()) return std::nullopt;
++	return pos;
++}
++
++bool MovieRecorder::Resume(const string& movie, const string& path)
++{
++	namespace fs = std::filesystem;
++	if(FolderUtilities::GetExtension(movie) != ".mmo" || FolderUtilities::GetExtension(path) != ".mss") return false;
++	stringstream state;
++	{
++		ifstream file(path, ios::binary | ios::ate);
++		if(!file || file.tellg() < 40 || file.tellg() > 32 * 1024 * 1024) return false;
++		file.seekg(0);
++		if(!(state << file.rdbuf())) return false;
++	}
++	string hash = SHA1::GetHash(state);
++	state.clear();
++	state.seekg(0);
++	ZipReader reader;
++	ifstream file(movie, ios::binary | ios::ate);
++	if(!file || file.tellg() <= 0 || file.tellg() > 256 * 1024 * 1024) return false;
++	file.seekg(0);
++	_parentHash = SHA1::GetHash(file);
++	file.clear();
++	file.seekg(0);
++	if(!reader.LoadArchive(file)) return false;
++	file.close();
++
++	stringstream settings, current, info;
++	GetGameSettings(current);
++	if(!reader.GetStream("GameSettings.txt", settings) || settings.str() != current.str() ||
++		!reader.GetStream("Input.txt", _inputData)) return false;
++	for(auto& name : reader.GetFileList()) {
++		if(name == "SaveState.mss") {
++			if(!reader.GetStream(name, _saveStateData) || _saveStateData.tellp() < 40) return false;
++			_hasSaveState = true;
++		} else if(name == "MovieInfo.txt") {
++			if(!reader.GetStream(name, info)) return false;
++			_movieInfo = info.str();
++		} else if(name.rfind("Battery", 0) == 0 && name.find_first_of("/\\") == string::npos) {
++			if(!reader.ExtractFile(name, _batteryData[name.substr(7)])) return false;
++		} else if(name != "Input.txt" && name != "GameSettings.txt" && name != "PatchData.dat" && name != CheckpointIndex) {
++			// A custom input track cannot safely be truncated as plain text.
++			return false;
++		}
++	}
++
++	string inputs = _inputData.str();
++	if(reader.CheckFile(CheckpointIndex)) {
++		stringstream index;
++		string version, fingerprint, key;
++		size_t offset;
++		if(!reader.GetStream(CheckpointIndex, index) || !(index >> version >> fingerprint) ||
++			version != "v1" || index.get() != '\n') return false;
++		string rows = index.str().substr((size_t)index.tellg());
++		if(fingerprint != HistoryHash(settings.str() + rows)) return false;
++		while(index >> key) {
++			if(key.size() != 40 || !(index >> offset) || offset > inputs.size() ||
++				(offset && inputs[offset - 1] != '\n')) return false;
++			_checkpoints[key] = offset;
++		}
++		if(!_checkpoints.count(hash)) return false;
++	} else {
++		auto offset = VerifySnesPrefix(_emu, movie, state, inputs, _saveStateData);
++		if(!offset) return false;
++		_checkpoints[hash] = *offset;
++	}
++	RestoreCheckpoint(_checkpoints.at(hash));
++	_saveStateData.clear();
++	_saveStateData.seekg(0);
++
++	std::error_code ec;
++	auto original = fs::u8path(movie);
++	_filename = movie;
++	_pendingMovie = movie + ".pending";
++	if(fs::exists(fs::u8path(_pendingMovie), ec) || ec || SHA1::GetHash(movie) != _parentHash) return false;
++	for(unsigned n = 0; ; ++n) {
++		string suffix = n ? "." + std::to_string(n) : "";
++		auto backup = fs::u8path(movie + suffix + ".bak");
++		if(fs::copy_file(original, backup, fs::copy_options::none, ec)) break;
++		if(ec != std::errc::file_exists) return false;
++	}
++	auto writer = std::make_unique<ZipWriter>();
++	if(!writer->Initialize(_pendingMovie)) return false;
++	state.clear();
++	state.seekg(0);
++	if(!_emu->GetSaveStateManager()->LoadState(state)) {
++		writer->Save();
++		fs::remove(fs::u8path(_pendingMovie), ec);
++		return false;
++	}
++	_writer = std::move(writer);
++	_emu->ProcessEvent(EventType::StateLoaded);
++	_emu->GetNotificationManager()->RegisterNotificationListener(shared_from_this());
++	_emu->RegisterInputRecorder(this);
++	MessageManager::DisplayMessage("Movies", "MovieRecordingTo", FolderUtilities::GetFilename(movie, true));
++	return true;
 +}
 +
 +void MovieRecorder::RestoreCheckpoint(size_t inputBytes)
@@ -76,37 +314,42 @@
 +	_inputData.seekp(0, ios::end);
 +
 +	for(auto it = _checkpoints.begin(); it != _checkpoints.end();) {
-+		if(it->second.InputBytes > inputBytes) {
++		if(it->second > inputBytes) {
 +			it = _checkpoints.erase(it);
 +		} else {
 +			++it;
 +		}
 +	}
-+}
-+
+ }
+ 
  void MovieRecorder::RecordInput(vector<shared_ptr<BaseControlDevice>> devices)
- {
- 	for(shared_ptr<BaseControlDevice>& device : devices) {
 --- a/Core/Shared/Movies/MovieRecorder.h
 +++ b/Core/Shared/Movies/MovieRecorder.h
-@@ -23,6 +23,11 @@
+@@ -23,9 +23,15 @@
  	unique_ptr<ZipWriter> _writer;
  	std::unordered_map<string, vector<uint8_t>> _batteryData;
  	stringstream _inputData;
-+	struct Checkpoint {
-+		string StateHash;
-+		size_t InputBytes;
-+	};
-+	std::unordered_map<string, Checkpoint> _checkpoints;
++	// Content keys keep slot names and local paths out of portable movies.
++	std::unordered_map<string, size_t> _checkpoints;
++	string _pendingMovie;
++	string _parentHash;
++	string _movieInfo;
  	bool _hasSaveState = false;
  	stringstream _saveStateData;
  
-@@ -37,6 +42,9 @@
++	string HistoryHash(const string& settings);
+ 	void GetGameSettings(stringstream& out);
+ 	void WriteString(stringstream& out, string name, string value);
+ 	void WriteInt(stringstream& out, string name, uint32_t value);
+@@ -35,8 +41,12 @@
+ 	MovieRecorder(Emulator* emu);
+ 	virtual ~MovieRecorder();
  
++	bool Resume(const string& movie, const string& state);
  	bool Record(RecordMovieOptions options);
  	bool Stop();
-+	void SaveCheckpoint(const string& path, const string& hash);
-+	optional<size_t> FindCheckpoint(const string& path, istream& state);
++	void SaveCheckpoint(const string& hash);
++	optional<size_t> FindCheckpoint(istream& state);
 +	void RestoreCheckpoint(size_t inputBytes);
  
  	// Inherited via IInputRecorder
@@ -140,7 +383,7 @@
 +			}
 +			if(recorder) {
 +				state.seekg(0);
-+				recorder->SaveCheckpoint(filepath, SHA1::GetHash(state));
++				recorder->SaveCheckpoint(SHA1::GetHash(state));
 +			}
  			_emu->ProcessEvent(EventType::StateSaved);
  		}
@@ -148,15 +391,6 @@
  
  		if(showSuccessMessage) {
  			MessageManager::DisplayMessage("SaveStates", "SaveStateSavedFile", filepath);
-@@ -152,7 +167,7 @@
- 	return false;
- }
- 
--bool SaveStateManager::LoadState(istream& stream)
-+bool SaveStateManager::LoadState(istream& stream, const string& filepath)
- {
- 	if(!_emu->IsRunning()) {
- 		//Can't load a state if no game is running
 @@ -160,6 +175,16 @@
  	} else if(_emu->GetGameClient()->Connected()) {
  		MessageManager::DisplayMessage("Netplay", "NetplayNotAllowed");
@@ -166,7 +400,7 @@
 +	auto recorder = _emu->GetMovieManager()->GetRecorder();
 +	optional<size_t> checkpoint;
 +	if(recorder) {
-+		checkpoint = recorder->FindCheckpoint(filepath, stream);
++		checkpoint = recorder->FindCheckpoint(stream);
 +		if(!checkpoint) {
 +			MessageManager::DisplayMessage("Movies", "MovieStateMismatch");
 +			return false;
@@ -174,7 +408,15 @@
  	}
  
  	char header[3];
-@@ -206,9 +231,11 @@
+@@ -199,6 +224,7 @@
+ 
+ 		uint32_t nameLength = ReadValue(stream);
+ 
++		if(!stream || nameLength > 65536) return false;
+ 		vector<char> nameBuffer(nameLength);
+ 		stream.read(nameBuffer.data(), nameBuffer.size());
+ 		string romName(nameBuffer.data(), nameLength);
+@@ -206,9 +232,11 @@
  		DeserializeResult result = _emu->Deserialize(stream, fileFormatVersion, false, stateConsoleType);
  
  		if(result == DeserializeResult::Success) {
@@ -189,26 +431,6 @@
  
  			if(_emu->IsPaused() && !_emu->GetVideoRenderer()->IsRecording()) {
  				//Only send the saved frame if the emulation is paused and no avi recording is in progress
-@@ -234,7 +261,7 @@
- 	if(file.good()) {
- 		{
- 			auto lock = _emu->AcquireLock();
--			result = LoadState(file);
-+			result = LoadState(file, filepath);
- 			if(result) {
- 				_emu->ProcessEvent(EventType::StateLoaded);
- 			}
---- a/Core/Shared/SaveStateManager.h
-+++ b/Core/Shared/SaveStateManager.h
-@@ -34,7 +34,7 @@
- 	void SaveState(ostream& stream);
- 	bool SaveState(string filepath, bool showSuccessMessage = true);
- 	void SaveState(int stateIndex, bool displayMessage = true);
--	bool LoadState(istream& stream);
-+	bool LoadState(istream& stream, const string& filepath = "");
- 	bool LoadState(string filepath, bool showSuccessMessage = true);
- 	bool LoadState(int stateIndex);
- 
 --- a/Core/Shared/ShortcutKeyHandler.cpp
 +++ b/Core/Shared/ShortcutKeyHandler.cpp
 @@ -201,6 +201,8 @@

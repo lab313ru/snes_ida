@@ -2,6 +2,7 @@
 import ctypes as c
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,7 +31,7 @@ SAVE1, LOAD1 = 70, 82
 A, B, LEFT, RIGHT = 0, 1, 10, 11
 
 
-def verify(lib, root, source, mode):
+def verify(lib, root, source, mode, restart=False):
     lib.GetTimingInfo.restype = Timing
     for name in ("IsPaused", "IsShortcutAllowed", "LoadRom", "MovieRecording", "MoviePlaying"):
         getattr(lib, name).restype = c.c_bool
@@ -61,7 +62,8 @@ def verify(lib, root, source, mode):
         return frame() - start
 
     rom = root / source.name
-    shutil.copyfile(source, rom)
+    if not restart:
+        shutil.copyfile(source, rom)
     lib.InitDll()
     lib.InitializeEmu(str(root).encode(), None, None, 1, 1, 1, 1)
     # Win64 passes SnesConfig by reference. Port 1 type follows four KeyMappings and TurboSpeed.
@@ -72,17 +74,77 @@ def verify(lib, root, source, mode):
     wait(lambda: frame() > 4)
     pause()
     lib.InitializeDebugger()
+    if restart:
+        resume = lib.MovieResumeRecording
+        resume.argtypes = [c.c_char_p, c.c_char_p]
+        resume.restype = c.c_bool
+        slot = next((root / "SaveStates").glob("*_1.mss"))
+        movie = root / "record.mmo"
+        assert not Path(str(slot) + ".movie").exists()
+        backup = root / "record.mmo.bak"
+        state, dest = str(slot).encode(), str(movie).encode()
+        before = frame()
+        if restart == "legacy":
+            # Use only stock MMO entries and an ordinary MSS.
+            with zipfile.ZipFile(backup) as original, zipfile.ZipFile(movie, "w") as clean:
+                for name in original.namelist():
+                    if name != "Checkpoints.txt":
+                        clean.writestr(name, original.read(name))
+            backup = root / "record.mmo.1.bak"
+        else:
+            assert not resume(dest, str(next(slot.parent.glob("*_2.mss"))).encode())
+            saved = slot.read_bytes()
+            slot.write_bytes(saved + b"mismatch")
+            assert not resume(dest, state)
+            slot.write_bytes(saved)
+        with zipfile.ZipFile(movie) as original, zipfile.ZipFile(root / "changed.mmo", "w") as changed:
+            for name in original.namelist():
+                data = original.read(name)
+                changed.writestr(name, data.replace(b"A.", b".B") if name == "Input.txt" else data)
+        assert not resume(str(root / "changed.mmo").encode(), state)
+        assert not (root / "changed.mmo.bak").exists()
+        assert not backup.exists() and frame() == before and not lib.MovieRecording()
+        original_data = movie.read_bytes()
+        assert resume(dest, state) and lib.MovieRecording(), restart
+        assert movie.read_bytes() == backup.read_bytes() == original_data
+        checkpoint = frame()
+        assert checkpoint == int((root / "frame.txt").read_text())
+        run(RIGHT, 8)
+        lib.LoadState(1)
+        assert frame() == checkpoint
+        count = run(B, 5)
+        lib.MovieStop()
+        assert not Path(str(movie) + ".pending").exists()
+        assert backup.read_bytes() == original_data
+        with zipfile.ZipFile(backup) as parent, zipfile.ZipFile(movie) as child:
+            for name in parent.namelist():
+                if name not in ("Input.txt", "Checkpoints.txt"):
+                    assert child.read(name) == parent.read(name), name
+            prefix = [line for line in parent.read("Input.txt").splitlines() if b"L" not in line]
+            rows = child.read("Input.txt").splitlines()
+            assert rows[:len(prefix)] == prefix
+            assert [x[-12:] for x in rows[len(prefix):]] == [b".B.........."] * count, rows
+        lib.SetInputOverrides(0, Pad())
+        lib.MoviePlay(dest)
+        assert lib.MoviePlaying()
+        lib.Resume()
+        wait(lambda: not lib.MoviePlaying())
+        print("Restart and playback passed", mode, restart)
+        return
     lib.SaveState(3)
     path = root / "record.mmo"
     opt = Options()
     opt.file = str(path).encode()
     opt.mode = mode
+    opt.author = b"test"
+    opt.description = b"cross-session recording"
     lib.MovieRecord(opt)
     assert lib.MovieRecording() and lib.IsShortcutAllowed(LOAD1, 0)
     pause()
     first = run(A, 6)
     lib.ExecuteShortcut(Shortcut(SAVE1))
     saved = frame()
+    (root / "frame.txt").write_text(str(saved))
     run(RIGHT, 14)
     lib.SaveState(2)
     run(RIGHT, 5)
@@ -98,9 +160,12 @@ def verify(lib, root, source, mode):
         assert frame() == here and lib.MovieRecording()
     # Replacing a checkpoint on disk must not let us restore unrelated input history.
     folder = root / "SaveStates"
-    shutil.copyfile(next(folder.glob("*_3.mss")), next(folder.glob("*_1.mss")))
+    slot = next(folder.glob("*_1.mss"))
+    saved_state = slot.read_bytes()
+    shutil.copyfile(next(folder.glob("*_3.mss")), slot)
     lib.LoadState(1)
     assert frame() == here and lib.MovieRecording()
+    slot.write_bytes(saved_state)
     lib.MovieStop()
     with zipfile.ZipFile(path) as z:
         lines = z.read("Input.txt").decode().splitlines()
@@ -117,9 +182,13 @@ def verify(lib, root, source, mode):
 
 
 if __name__ == "__main__":
-    core = c.CDLL(str(Path(sys.argv[1]).resolve()))
-    with tempfile.TemporaryDirectory() as temp:
+    if len(sys.argv) == 4:
+        with tempfile.TemporaryDirectory() as temp:
+            for phase in ("record", "restart", "legacy"):
+                subprocess.run([sys.executable, *sys.argv, temp, phase], check=True, timeout=40)
+    else:
+        core = c.CDLL(str(Path(sys.argv[1]).resolve()))
         try:
-            verify(core, Path(temp), Path(sys.argv[2]), int(sys.argv[3]))
+            verify(core, Path(sys.argv[4]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[5] if sys.argv[5] != "record" else False)
         finally:
             core.Release()

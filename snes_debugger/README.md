@@ -16,7 +16,8 @@ snes_ida/
     mesen/snes-ui-ready.patch  publishes the emulator-ready signal for F9
     mesen/clock-tower-movie.patch  supports the RNG track in the converted Clock Tower S-ending movie
     mesen/movie-folders.patch     remembers the last playback and recording folders
-    mesen/movie-rerecord.patch    supports loading checkpoints during recording
+    mesen/movie-rerecord.patch    indexes recording checkpoints inside the MMO
+    mesen/movie-resume.patch      resumes a saved branch after restarting MesenCE
     mesen/snes-screenshot.patch   captures emulator frames
     mesen/standalone.patch        isolates --no-ida launches from debugger sessions
     mesen/Bridge.targets  includes the adapter when building the Mesen UI
@@ -74,8 +75,30 @@ While recording, press **Shift+F1** to save slot 1 and **F1** to retry from it.
 The recorder keeps every controller poll before the save and replaces subsequent input
 with your next attempt. You can retry repeatedly and use other slots or named state files.
 Loading an earlier checkpoint invalidates later checkpoints on the discarded branch.
-Use the same slot or file path within the current recording. States saved before recording
-or replaced on disk are rejected. Stop recording normally to finalize the standard MMO.
+Mesen identifies states by their contents, so you can rename or move the files.
+
+### Continue after restarting MesenCE
+
+1. Save a slot with **Shift+F1** or save a named state during recording. Stop the movie
+   or close MesenCE normally so it finishes writing the MMO.
+2. Open the same ROM with the same patch, cheats and emulation settings. Select
+   **Tools > Movies > Resume recording...**.
+3. Pick the original `.mmo`, then the ordinary `.mss` (slot 1 ends in `_1.mss`). Confirm.
+4. Continue playing from the saved position. Use **Movies > Stop** to finish.
+
+For `run.mmo`, Mesen keeps the original as `run.mmo.bak`, then `run.mmo.1.bak` and so on.
+It writes the new branch to `run.mmo.pending` and replaces `run.mmo` only after finalization.
+If a pending file already exists, move it aside before retrying. To use a backup, copy it
+to a new filename ending in `.mmo`.
+
+New recordings store a small optional `Checkpoints.txt` inside the MMO archive.
+Normal playback ignores this entry. The savestate format is unchanged and no
+`.mss.movie` file is needed. A checkpoint must belong to the retained input history.
+
+For older SNES movies without an index, Mesen replays the input in a separate console
+and compares the emulated state at the saved clock. This can take time. If replay
+cannot reproduce the state, the movie stays untouched. Custom tracks such as the
+converted Clock Tower RNG track are unsupported for recording resumes.
 
 ## Executed instructions
 
@@ -126,7 +149,7 @@ PC shows the address in the IDA disassembly. PBR shows the bank the CPU is actua
 
 Use IDA’s **Call stack** while suspended to see the current 65C816 instruction and the calls recorded by Mesen. IDA imports newly executed opcode addresses into unknown mapped bytes at stops. Closing the Mesen window or powering off the cartridge normally also delivers pending instructions and M/X observations. Mesen publishes a session-specific file after the emulation thread stops, and IDA consumes it on session exit. Existing data definitions are preserved. For memory operands, IDA uses the paused CPU state to resolve the effective address and read its live value.
 
-Open **View → Open subviews → SNES operand width mismatches** to compare the current IDA database width with the widths Mesen observed when the instruction executed. The table also shows the emulated M or X flag. Double-click a row to jump to the instruction, then use **Shift+X** in disassembly to change its database width. Observations are saved with the IDB. When a debugging session ends with unresolved mismatches, IDA opens the table automatically. Reopening a database with unresolved mismatches offers to open the table. Corrected rows disappear on refresh. An instruction executed at both widths stays listed because either database width disagrees with one execution path.
+Open **View → Open subviews → SNES operand width mismatches** to compare the current IDA database width with the widths Mesen observed when the instruction executed. The table also shows the emulated M or X flag. Double-click a row to jump to the instruction, then use **Shift+X** in disassembly to change its database width. Observations are saved with the IDB. When a debugging session ends with unresolved mismatches, IDA opens the table automatically. Reopening a database with unresolved mismatches offers to open the table. Corrected rows disappear on refresh. Select a row and press **Delete** (or the delete button) to clear the persisted observations behind it; use this to dismiss mismatches that are expected artifacts, such as code the workflow live-patches (the scene tour's spin NOPs). An instruction executed at both widths stays listed because either database width disagrees with one execution path.
 
 The same table reports **Executed inside instruction** when an opcode fetched by Mesen falls inside an instruction in the current IDB. **Emulated PC** identifies the fetched opcode. Double-click the row to inspect the covering instruction at **IDA address**. The IDB retains executed addresses, so changing the instruction boundaries can clear or restore a row without another debugging session. Databases saved with an older plugin retain their previous width observations. Run the ROM again to collect starts for other opcodes.
 

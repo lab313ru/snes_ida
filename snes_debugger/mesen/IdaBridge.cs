@@ -31,6 +31,7 @@ internal sealed class IdaBridge
     [DllImport(EmuApi.DllName)] private static extern uint GetIdaOpcodeWidths([Out] ulong[] records, uint capacity);
     [DllImport(EmuApi.DllName)] private static extern ulong GetIdaWidthAt(uint pc, byte opcode, byte flags);
     [DllImport(EmuApi.DllName)] private static extern uint GetIdaScreenshot([Out] byte[] output, uint capacity);
+    [DllImport(EmuApi.DllName)] private static extern bool IsExecutionStopped();
     private readonly ulong[] widthBatch = new ulong[1024];
     private static IdaBridge? exitSession;
     private readonly object exitMapLock = new();
@@ -285,7 +286,8 @@ internal sealed class IdaBridge
             return;
         }
         if(e.NotificationType == ConsoleNotificationType.CodeBreak) {
-            Volatile.Write(ref lastStop, new Stop(Marshal.PtrToStructure<BreakEvent>(e.Parameter)));
+            var stop = new Stop(Marshal.PtrToStructure<BreakEvent>(e.Parameter));
+            Volatile.Write(ref lastStop, stop);
             return;
         }
         if(e.NotificationType != ConsoleNotificationType.GameLoaded)
@@ -365,7 +367,8 @@ internal sealed class IdaBridge
                         // This query only reads counters. Don't wait for the UI thread
                         // while a Mesen dialog is open or the main window is busy.
                         if(command == "RESUMED" && attached) {
-                            Reply(Interlocked.Read(ref resumeEpoch) != session.reportedEpoch ? "OK YES" : "OK NO");
+                            bool yes = Interlocked.Read(ref resumeEpoch) != session.reportedEpoch;
+                            Reply(yes ? "OK YES" : "OK NO");
                             continue;
                         }
                         if(Application.Current == null) throw new InvalidOperationException("Mesen GUI is starting");

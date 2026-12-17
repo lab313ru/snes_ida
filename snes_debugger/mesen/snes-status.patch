@@ -47,12 +47,12 @@
  }
  }
  
-@@ -317,7 +326,7 @@
+@@ -313,7 +322,7 @@
  	}
  
  	if(type == MemoryOperationType::ExecOpCode) {
 -		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR);
 +		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS, state.D, state.DBR, state.EmulationMode);
- 		_cdlExt->ProcessOpCodeFetch();
  		if(_traceLogger->IsEnabled()) {
  			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);
+ 			_traceLogger->Log(state, disInfo, operation, addressInfo);

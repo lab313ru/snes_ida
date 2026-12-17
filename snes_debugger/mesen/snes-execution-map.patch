@@ -62,14 +62,14 @@
  SnesDebugger::SnesDebugger(Debugger* debugger, CpuType cpuType) : IDebugger(debugger->GetEmulator())
  {
  	_cpuType = cpuType;
-@@ -236,6 +291,7 @@
+@@ -232,6 +287,7 @@
  	}
  
  	if(type == MemoryOperationType::ExecOpCode) {
 +		if(_cpuType == CpuType::Snes) RecordIdaOpcode(addr, value, state.EmulationMode ? state.PS | 0x30 : state.PS);
- 		_cdlExt->ProcessOpCodeFetch();
  		if(_traceLogger->IsEnabled()) {
  			DisassemblyInfo disInfo = _disassembler->GetDisassemblyInfo(addressInfo, addr, state.PS, _cpuType);
+ 			_traceLogger->Log(state, disInfo, operation, addressInfo);
 --- a/InteropDLL/DebugApiWrapper.cpp
 +++ b/InteropDLL/DebugApiWrapper.cpp
 @@ -22,10 +22,15 @@

@@ -1,0 +1,100 @@
+--- a/InteropDLL/RecordApiWrapper.cpp
++++ b/InteropDLL/RecordApiWrapper.cpp
+@@ -58,6 +58,11 @@
+ 		return _emu->GetMovieManager()->Recording();
+ 	}
+ 
++	DllExport bool __stdcall MovieResumeRecording(const char* movie, const char* state)
++	{
++		return movie && state && _emu->GetMovieManager()->ResumeRecording(movie, state);
++	}
++
+ 	DllExport void __stdcall MovieRecord(RecordMovieOptions options)
+ 	{
+ 		_emu->GetMovieManager()->Record(options);
+--- a/UI/Interop/RecordApi.cs
++++ b/UI/Interop/RecordApi.cs
+@@ -22,6 +22,8 @@
+ 
+ 		[DllImport(DllPath)] public static extern void MoviePlay([MarshalAs(UnmanagedType.LPUTF8Str)] string filename);
+ 		[DllImport(DllPath)] public static extern void MovieRecord(RecordMovieOptions options);
++		[DllImport(DllPath)][return: MarshalAs(UnmanagedType.I1)]
++		public static extern bool MovieResumeRecording([MarshalAs(UnmanagedType.LPUTF8Str)] string movie, [MarshalAs(UnmanagedType.LPUTF8Str)] string state);
+ 		[DllImport(DllPath)] public static extern void MovieStop();
+ 		[DllImport(DllPath)][return: MarshalAs(UnmanagedType.I1)] public static extern bool MoviePlaying();
+ 		[DllImport(DllPath)][return: MarshalAs(UnmanagedType.I1)] public static extern bool MovieRecording();
+--- a/UI/Localization/resources.en.xml
++++ b/UI/Localization/resources.en.xml
+@@ -1857,6 +1857,8 @@
+ 
+ 		<Message ID="InstallHdPackWrongRom">The selected HD Pack is not compatible with the currently running game and cannot be installed.</Message>
+ 		<Message ID="InstallHdPackError">An error occurred while trying to install the HD Pack: &#xA;&#xA;{0}</Message>
++		<Message ID="MovieResumeConfirm">Resume from this savestate? Mesen will back up the original movie next to it and replace the input after the save. Checking older movies can take time.</Message>
++		<Message ID="MovieResumeFailed">Could not verify this checkpoint or back up the movie. Use a matching movie, savestate, ROM and emulation settings in a writable folder.</Message>
+ 		<Message ID="InstallHdPackInvalidPack">The selected file is not a valid HD Pack.</Message>
+ 		<Message ID="InstallHdPackInvalidZipFile">The selected file is not a valid ZIP file.</Message>
+ 		<Message ID="InstallHdPackConfirmOverwrite">The destination folder ({0}) already exists - are you sure you want to overwrite it?</Message>
+--- a/UI/ViewModels/MainMenuViewModel.cs
++++ b/UI/ViewModels/MainMenuViewModel.cs
+@@ -786,6 +786,26 @@
+ 						}
+ 					},
+ 					new MainMenuAction() {
++						ActionType = ActionType.Custom,
++						CustomText = "Resume recording...",
++						IsEnabled = () => IsGameRunning && !RecordApi.MovieRecording() && !RecordApi.MoviePlaying() && !NetplayApi.IsConnected(),
++						OnClick = async () => {
++							string? movie = await FileDialogHelper.OpenFile(ConfigManager.MovieRecordFolder, wnd, FileDialogHelper.MesenMovieExt);
++							if(movie == null) {
++								return;
++							}
++							string? state = await FileDialogHelper.OpenFile(ConfigManager.SaveStateFolder, wnd, FileDialogHelper.MesenSaveStateExt);
++							if(state == null || await MesenMsgBox.Show(wnd, "MovieResumeConfirm", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) {
++								return;
++							}
++							if(await Task.Run(() => RecordApi.MovieResumeRecording(movie, state))) {
++								ConfigManager.Config.MainWindow.LastMovieRecordFolder = Path.GetDirectoryName(movie)!;
++							} else {
++								await MesenMsgBox.Show(wnd, "MovieResumeFailed", MessageBoxButtons.OK, MessageBoxIcon.Error);
++							}
++						}
++					},
++					new MainMenuAction() {
+ 						ActionType = ActionType.Stop,
+ 						IsEnabled = () => IsGameRunning && (RecordApi.MovieRecording() || RecordApi.MoviePlaying()),
+ 						OnClick = () => {
+--- a/Core/Shared/Emulator.cpp
++++ b/Core/Shared/Emulator.cpp
+@@ -287,7 +287,8 @@
+ {
+ 	bool useSpinWait = !_settings->GetVideoConfig().DisableHighPrecisionFramePacing && (_settings->GetEmulationSpeed() >= 50 && _settings->GetEmulationSpeed() <= 200);
+ 
+-	if(!_isRunAheadFrame) {
++	// A synchronous movie verification instance has no emulation thread or frame limiter.
++	if(!_isRunAheadFrame && _frameLimiter) {
+ 		_frameLimiter->ProcessFrame();
+ 		while(_frameLimiter->WaitForNextFrame(useSpinWait)) {
+ 			if(_stopFlag || _frameDelay != GetFrameDelay() || _paused || _pauseOnNextFrame || _lockCounter > 0) {
+--- a/Core/Shared/Movies/MovieManager.cpp
++++ b/Core/Shared/Movies/MovieManager.cpp
+@@ -23,6 +23,20 @@
+ 	if(recorder->Record(options)) {
+ 		_recorder.reset(recorder);
+ 	}
++}
++
++bool MovieManager::ResumeRecording(const string& movie, const string& state)
++{
++	auto lock = _emu->AcquireLock();
++	if(!_emu->IsRunning() || Playing() || Recording()) {
++		return false;
++	}
++	auto recorder = std::make_shared<MovieRecorder>(_emu);
++	if(!recorder->Resume(movie, state)) {
++		return false;
++	}
++	_recorder.reset(recorder);
++	return true;
+ }
+ 
+ void MovieManager::Play(VirtualFile file, bool forTest)
